@@ -98,10 +98,24 @@ const AUTO_BOOK = {
 const AUTO_SKIP = {
 /*AUTO-SKIP-BEGIN*/
   "refs": [],
+  "models": [],
   "handoffs": [],
   "bestRef": ""
 /*AUTO-SKIP-END*/
 };
+
+// skip 名单是账号级的（ref 由 user+plan 算出），但 onAccount 是全局钩子：
+// 同一个账号的 free 模型可能挂在别的 routing 组里，不该被付费额度耗尽连坐。
+// models 是 hooks 写出的 nearest-expiry 组模型全名（provider/model，小写）。
+// account.model 是 provider 侧短名，需拼上 account.provider 还原全名再比较。
+// 不在集合里放行；取不到 provider/model 时也放行，避免误伤未知账号。
+function skipAllowedForModel(account) {
+  const models = AUTO_SKIP.models;
+  if (!Array.isArray(models) || !models.length) return true;
+  if (!account || typeof account.provider !== 'string' || typeof account.model !== 'string') return false;
+  const full = `${account.provider}/${account.model}`.toLowerCase();
+  return models.indexOf(full) >= 0;
+}
 
 // 每次实际下发订阅账号前检查：耗尽账号直接跳过，试下一个候选。
 // 返回 undefined 表示正常用该账号；返回 null 算失败（fail open），不跳过。
@@ -115,7 +129,8 @@ export function onAccount(account, ctx) {
   try { now = Date.now(); } catch (e) { now = 0; }
   const refs = AUTO_SKIP.refs;
   if (!account || typeof account.ref !== 'string') return undefined;
-  if (Array.isArray(refs)) {
+  const modelOk = skipAllowedForModel(account);
+  if (Array.isArray(refs) && modelOk) {
     for (let i = 0; i < refs.length; i++) {
       if (refs[i] === account.ref) return { skip: true };
     }
@@ -128,7 +143,7 @@ export function onAccount(account, ctx) {
     for (let i = 0; i < handoffs.length; i++) {
       if (handoffs[i] && handoffs[i].ref === account.ref) { matched = handoffs[i]; break; }
     }
-    if (matched && account.ref !== AUTO_SKIP.bestRef &&
+    if (matched && modelOk && account.ref !== AUTO_SKIP.bestRef &&
         typeof matched.at === 'number' && now - matched.at <= 10 * 60 * 1000) {
       const rows = typeof matched.key === 'string' ? AUTO_BOOK[matched.key] : null;
       let soonest = Infinity;
