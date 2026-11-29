@@ -236,18 +236,14 @@ async function sync() {
   // 生成跳过名单：x 耗尽账号 + 短窗刚耗尽交接事件 + 全组最优账号 ref。
   // 整组耗尽时清空 skip，避免所有候选被 skip 导致请求失败。
   const skipRefs = buildSkipRefs(data.data, book);
-  // nearestGroups 返回 { groups, models }，这里只取模型集合写进 skip 块，
-  // 供 onAccount 判断当前账号是否属于 nearest-expiry 组。
-  const skipModels = nearestModels(nearestGroups());
   let prevSkipObj = null;
   try {
     const m = content.match(skipRe);
     prevSkipObj = JSON.parse(`{${m[0].replace(/\/\*AUTO-SKIP-BEGIN\*\//, '').replace(/\/\*AUTO-SKIP-END\*\//, '').trim().replace(/,$/, '')}}`);
   } catch (e) { prevSkipObj = null; }
   const handoff = buildHandoffs(data.data, book, parseBlock(content), prevSkipObj);
-  const skipObj = { refs: skipRefs, models: skipModels, handoffs: handoff.handoffs, bestRef: handoff.bestRef };
+  const skipObj = { refs: skipRefs, handoffs: handoff.handoffs, bestRef: handoff.bestRef };
   const skipBlock = `/*AUTO-SKIP-BEGIN*/\n  "refs": ${JSON.stringify(skipObj.refs)},\n` +
-    `  "models": ${JSON.stringify(skipObj.models)},\n` +
     `  "handoffs": ${JSON.stringify(skipObj.handoffs)},\n` +
     `  "bestRef": ${JSON.stringify(skipObj.bestRef)}\n/*AUTO-SKIP-END*/`;
   const bookSame = sameOrdering(parseBlock(content), book);
@@ -284,33 +280,18 @@ function accountRef(key, user, plan) {
 // "officeace/deepseek-v4.1-flash"，取 provider id 部分。
 function nearestGroups() {
   const groups = [];
-  const models = new Set();
   try {
     const d = JSON.parse(readFileSync(PROVIDERS_PATH, 'utf8'));
     for (const g of (Array.isArray(d.groups) ? d.groups : [])) {
       if (g.routing !== ROUTING_ID) continue;
       const providers = new Set();
       for (const m of (Array.isArray(g.members) ? g.members : [])) {
-        if (typeof m !== 'string' || m.indexOf('/') <= 0) continue;
-        providers.add(m.slice(0, m.indexOf('/')));
-        models.add(m);
+        if (typeof m === 'string' && m.indexOf('/') > 0) providers.add(m.slice(0, m.indexOf('/')));
       }
       if (providers.size) groups.push(providers);
     }
   } catch {}
-  return { groups, models };
-}
-
-// onAccount 用 current provider + model 判断 skip 是否属于 nearest-expiry 组。
-// magpie 的 account.model 是短名（provider 侧的模型 id，可能自身含斜杠），
-// account.provider + "/" + account.model 才等于 providers.json 的 member 全名。
-// 只写全名小写，避免短名跨 provider 撞名误伤，也吃掉大小写归一化差异。
-function nearestModels(data) {
-  const out = new Set();
-  for (const m of (data && data.models instanceof Set ? data.models : [])) {
-    out.add(m.toLowerCase());
-  }
-  return [...out].sort();
+  return groups;
 }
 
 // 解析现有 skip 块，供等价判断使用（整体结构比较，含 handoffs/bestRef）
@@ -319,7 +300,7 @@ function parseSkip(text) {
   if (!m) return null;
   try {
     const o = JSON.parse(`{${m[1].trim().replace(/,$/, '')}}`);
-    return JSON.stringify({ refs: o.refs || [], models: o.models || [], handoffs: o.handoffs || [], bestRef: o.bestRef || '' });
+    return JSON.stringify({ refs: o.refs || [], handoffs: o.handoffs || [], bestRef: o.bestRef || '' });
   } catch { return null; }
 }
 
@@ -345,8 +326,7 @@ function isShortWindow(e, now) {
 function buildHandoffs(dataRows, book, prevBook, prevSkip) {
   const key = readRefKey();
   if (!key) return { handoffs: [], bestRef: '' };
-  const nearestData = nearestGroups();
-  const groups = nearestData.groups;
+  const groups = nearestGroups();
   if (!groups.length) return { handoffs: [], bestRef: '' };
   const nearestSet = new Set();
   for (const g of groups) for (const p of g) nearestSet.add(p);
@@ -392,8 +372,7 @@ function buildHandoffs(dataRows, book, prevBook, prevSkip) {
 function buildSkipRefs(dataRows, book) {
   const key = readRefKey();
   if (!key) { log('ref key not ready, skip list empty'); return []; }
-  const nearestData = nearestGroups();
-  const groups = nearestData.groups;
+  const groups = nearestGroups();
   if (!groups.length) return [];
   const nearestSet = new Set();
   for (const g of groups) for (const p of g) nearestSet.add(p);

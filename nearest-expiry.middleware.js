@@ -98,23 +98,23 @@ const AUTO_BOOK = {
 const AUTO_SKIP = {
 /*AUTO-SKIP-BEGIN*/
   "refs": [],
-  "models": [],
   "handoffs": [],
   "bestRef": ""
 /*AUTO-SKIP-END*/
 };
 
 // skip 名单是账号级的（ref 由 user+plan 算出），但 onAccount 是全局钩子：
-// 同一个账号的 free 模型可能挂在别的 routing 组里，不该被付费额度耗尽连坐。
-// models 是 hooks 写出的 nearest-expiry 组模型全名（provider/model，小写）。
-// account.model 是 provider 侧短名，需拼上 account.provider 还原全名再比较。
-// 不在集合里放行；取不到 provider/model 时也放行，避免误伤未知账号。
-function skipAllowedForModel(account) {
-  const models = AUTO_SKIP.models;
-  if (!Array.isArray(models) || !models.length) return true;
-  if (!account || typeof account.provider !== 'string' || typeof account.model !== 'string') return false;
-  const full = `${account.provider}/${account.model}`.toLowerCase();
-  return models.indexOf(full) >= 0;
+// 免费模型本身不消耗额度，调用 free 模型时不应被账号级 skip 卡住；
+// 付费模型仍按 ref skip，保证限时额度烧完后 turn 快速轮转。
+// magpie 没有暴露价格字段，只能按模型名判定：路径或冒号分隔的任一段
+// 等于 free 或以 -free 结尾（覆盖 hy4-flash-free、:free、xxx-free/yyy 等形态）。
+function isFreeModel(model) {
+  if (typeof model !== 'string') return false;
+  const parts = model.toLowerCase().split(/[/:]/);
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i] === 'free' || parts[i].endsWith('-free')) return true;
+  }
+  return false;
 }
 
 // 每次实际下发订阅账号前检查：耗尽账号直接跳过，试下一个候选。
@@ -129,8 +129,9 @@ export function onAccount(account, ctx) {
   try { now = Date.now(); } catch (e) { now = 0; }
   const refs = AUTO_SKIP.refs;
   if (!account || typeof account.ref !== 'string') return undefined;
-  const modelOk = skipAllowedForModel(account);
-  if (Array.isArray(refs) && modelOk) {
+  // 免费模型不消耗额度：粘性留着无所谓，skip 反而会误伤，直接放行。
+  if (isFreeModel(account.model)) return undefined;
+  if (Array.isArray(refs)) {
     for (let i = 0; i < refs.length; i++) {
       if (refs[i] === account.ref) return { skip: true };
     }
@@ -143,7 +144,7 @@ export function onAccount(account, ctx) {
     for (let i = 0; i < handoffs.length; i++) {
       if (handoffs[i] && handoffs[i].ref === account.ref) { matched = handoffs[i]; break; }
     }
-    if (matched && modelOk && account.ref !== AUTO_SKIP.bestRef &&
+    if (matched && account.ref !== AUTO_SKIP.bestRef &&
         typeof matched.at === 'number' && now - matched.at <= 10 * 60 * 1000) {
       const rows = typeof matched.key === 'string' ? AUTO_BOOK[matched.key] : null;
       let soonest = Infinity;
