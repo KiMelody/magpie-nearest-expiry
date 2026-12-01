@@ -7,7 +7,8 @@
 //       仍有 30 天内会作废的批次或 48h 内到期的窗口时豁免 spent，先把临期额烧完。
 // options.timeRules 可按供应商前缀在指定时段降权（软降权，排到同组末尾仍可兜底）；
 //       有效排序键按 UTC+8 自然日算 4 天内到期的账号豁免降权，保持正常使用。
-//       默认 workbuddy 每天 08:30-22:00，opencode-go 工作日 09:00-12:00、14:00-18:00。
+// 峰价时段所有账号统一采用工作日 09:00-12:00、14:00-18:00 口径（opencode-go 口径），
+//       不再为 workbuddy 单设每天 08:30-22:00 的例外。
 // options.peakPricing 列出有峰谷价的供应商（默认官方 4 类 + workbuddy）；同刻到期时
 //       这类供应商优先，用于低谷期多用按峰谷计费的额度，不越过更早到期的账号。
 // options.freeModels 列出限时免费的「请求组 + 账号渠道」：
@@ -30,10 +31,8 @@ const BAND_MS = 5 * 60 * 1000; // 到期时间相差 5 分钟内视作同一档�
 const NEAR_DUE_MS = 16 * 3600 * 1000; // 距到期不足 16h 的有峰谷账号无视峰谷、按到期优先烧
 const SMALL_WINDOW_MS = 24 * 3600 * 1000; // 带 o 且 24h 内到期的批次算小窗口，与 d 签到窗同等待遇
 const DUE_BAND_MS = 3 * 86400 * 1000; // 到期分档宽度：跨档按到期优先，档内才比峰谷偏好
-// 全局峰价口径：工作日 09:00-12:00、14:00-18:00（opencode-go 口径）。
-// workbuddy 例外，用每天 08:30-22:00，命中时覆盖全局判定。
+// 峰价口径：所有账号统一工作日 09:00-12:00、14:00-18:00（opencode-go 口径）。
 const GLOBAL_PEAK_WINDOW = { days: [1, 2, 3, 4, 5], windows: [['09:00', '12:00'], ['14:00', '18:00']] };
-const WORKBUDDY_PEAK_WINDOW = { days: [0, 1, 2, 3, 4, 5, 6], windows: [['08:30', '22:00']] };
 const TZ8_MS = 8 * 3600 * 1000; // UTC+8 偏移
 // 前缀边界匹配：workbuddy 不能误伤 workbuddy-ai；key 为前缀本身或前缀后跟 @/: 才算命中
 function prefixHit(key, prefix) {
@@ -92,10 +91,9 @@ function dayDiff8(now, targetMs) {
     return Math.round((y1 - y0) / 86400000);
   } catch (e) { return 9999; }
 }
-// 当前时刻是否为该账号的峰价时段：workbuddy 用自己的 08:30-22:00 口径，其余用全局工作日口径。
-function peakHourFor(key, local) {
+// 当前时刻是否为峰价时段：所有账号统一工作日口径。
+function peakHourFor(local) {
   if (local.day < 0) return false;
-  if (prefixHit(key, 'workbuddy')) return inWindow(local, WORKBUDDY_PEAK_WINDOW);
   return inWindow(local, GLOBAL_PEAK_WINDOW);
 }
 // 按 pool 记住档内上一次选中的 key；模块常驻，热重载会清零（额度数据变了本就该重排）。
@@ -322,7 +320,7 @@ export const strategies = {
       }
       const remain = soonMin > 0 && now > 0 ? soonMin - now : Infinity;
       const protect = remain <= NEAR_DUE_MS; // 临期保护：无视峰谷，按到期优先
-      const peakNow = peakHourFor(key, local); // 当前是否峰价时段（workbuddy 单独口径）
+      const peakNow = peakHourFor(local); // 当前是否峰价时段（所有账号统一口径）
       // peakRank 越小越优先，用统一四级尺度反映"当前用这个账号划不划算"：
       //   0 谷价用峰谷账号（最省）/ 临期保护（无视峰谷）
       //   1 峰价用无峰谷账号
