@@ -1,8 +1,8 @@
 // magpie 路由策略：nearest-expiry —— 会作废的额度最先烧。
 // 同刻时优先有峰谷价的供应商（低谷期省成本）；高峰降权把这类供应商推后。
 // peakPricing 取 magpie 官方 4 类 + 单独维护的 workbuddy，可用 options 覆盖。
-// 精确到期时刻升序 → 同一时刻：有峰谷价者优先 → 再按 used 决胜
-//       → 无到期数据的（无期限额度）垫后 → resting/已用尽（used>=98）垫底。
+// 精确到期时刻升序 → 先按到期档（dueBandDays，默认3天）分档，跨档早到期优先；
+//       同档内再比峰谷时段偏好 → 再用已用比例决胜 → 无到期数据的垫后 → resting/已用尽（used>=98）垫底。
 //       30 天外的窗口按无到期数据处理，长时效额度不抢第一档；used>=98 但账本
 //       仍有 30 天内会作废的批次或 48h 内到期的窗口时豁免 spent，先把临期额烧完。
 // options.timeRules 可按供应商前缀在指定时段降权（软降权，排到同组末尾仍可兜底）；
@@ -29,6 +29,7 @@ const URGENT_MS = 48 * 3600 * 1000; // 48h 内到期的窗口（含 d 签到）�
 const BAND_MS = 5 * 60 * 1000; // 到期时间相差 5 分钟内视作同一档，档内轮换
 const NEAR_DUE_MS = 16 * 3600 * 1000; // 距到期不足 16h 的有峰谷账号无视峰谷、按到期优先烧
 const SMALL_WINDOW_MS = 24 * 3600 * 1000; // 带 o 且 24h 内到期的批次算小窗口，与 d 签到窗同等待遇
+const DUE_BAND_MS = 3 * 86400 * 1000; // 到期分档宽度：跨档按到期优先，档内才比峰谷偏好
 // 全局峰价口径：工作日 09:00-12:00、14:00-18:00（opencode-go 口径）。
 // workbuddy 例外，用每天 08:30-22:00，命中时覆盖全局判定。
 const GLOBAL_PEAK_WINDOW = { days: [1, 2, 3, 4, 5], windows: [['09:00', '12:00'], ['14:00', '18:00']] };
@@ -192,6 +193,7 @@ export const strategies = {
     const cfg = options && typeof options === 'object' ? options : {};
     const timeRules = Array.isArray(cfg.timeRules) ? cfg.timeRules : [];
     const deferDueDays = typeof cfg.deferDueDays === 'number' ? cfg.deferDueDays : 4;
+    const dueBandMs = typeof cfg.dueBandDays === 'number' ? cfg.dueBandDays * 86400 * 1000 : DUE_BAND_MS;
     // 峰谷价供应商清单：无 options 时用 magpie 官方 4 类 + 单独维护的 workbuddy
     const peakList = Array.isArray(cfg.peakPricing) ? cfg.peakPricing :
       ['deepseek', 'commandcode', 'opencode-go', 'ollama-cloud', 'workbuddy'];
@@ -340,10 +342,26 @@ export const strategies = {
         weak: sortIsWeak, defer: defer, peak: peak, used: typeof s.used === 'number' ? s.used : 0,
         protect: protect, peakRank: peakRank, key: key });
     }
+    // 到期分档：以全局最早到期为基准，每 dueBandMs 一档。跨档一律早到期优先，
+    // 避免谷价时峰谷偏好把所有有峰谷账号顶到远期账号之前、浪费更早作废的额度；
+    // 同档内仍按 peakRank 决胜，保留峰谷省钱效果。无到期数据(soon=0)的账号单独沉底。
+    let minSoon = 0;
+    for (let i = 0; i < rank.length; i++) {
+      const s = rank[i].soon;
+      if (s > 0 && (minSoon === 0 || s < minSoon)) minSoon = s;
+    }
+    for (let i = 0; i < rank.length; i++) {
+      const s = rank[i].soon;
+      // 限时免费命中且峰价：不受到期分档限制，确保压过所有付费账号；
+      // 谷价时相反，给一个极大档让它压到后段。
+      if (rank[i].free) rank[i].dueBand = rank[i].tier === 0 ? -1 : 1000000;
+      else rank[i].dueBand = s > 0 ? Math.floor((s - minSoon) / dueBandMs) : 1000000;
+    }
     rank.sort((a, b) => {
       if (a.tier !== b.tier) return a.tier - b.tier;
       if (a.protect !== b.protect) return a.protect ? -1 : 1; // 临期保护：无视峰谷，先烧
-      if (a.peakRank !== b.peakRank) return a.peakRank - b.peakRank; // 峰谷时段偏好
+      if (a.dueBand !== b.dueBand) return a.dueBand - b.dueBand; // 跨档：早到期的先烧
+      if (a.peakRank !== b.peakRank) return a.peakRank - b.peakRank; // 档内：峰谷时段偏好
       if (a.defer !== b.defer) return a.defer ? 1 : -1; // 时段降权：非降权者优先
       if (a.day8 > 0 && a.day8 === b.day8 && a.credit !== b.credit) {
         return a.credit ? -1 : 1; // 同一天：积分类先用
@@ -367,11 +385,12 @@ export const strategies = {
       const rot = normal.filter((r) => r.soon >= t0 && r.soon - t0 <= BAND_MS &&
         r.day8 === lead.day8 && r.credit === lead.credit &&
         r.weak === lead.weak && r.peak === lead.peak &&
-        r.protect === lead.protect && r.peakRank === lead.peakRank);
+        r.protect === lead.protect && r.peakRank === lead.peakRank &&
+        r.dueBand === lead.dueBand);
       if (rot.length > 1) {
         const p = `${typeof pool === 'string' ? pool : ''}|${lead.peak ? 'p' : 'n'}|` +
           `${lead.credit ? 'c' : 'f'}|${lead.weak ? 'w' : 's'}|${lead.day8}|` +
-          `${lead.protect ? 't' : '-'}|${lead.peakRank}`;
+          `${lead.protect ? 't' : '-'}|${lead.peakRank}|${lead.dueBand}`;
         const last = cursors[p];
         let at = -1;
         if (typeof last === 'string') {
