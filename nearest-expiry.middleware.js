@@ -10,9 +10,12 @@
 //       默认 workbuddy 每天 08:30-22:00，opencode-go 工作日 09:00-12:00、14:00-18:00。
 // options.peakPricing 列出有峰谷价的供应商（默认官方 4 类 + workbuddy）；同刻到期时
 //       这类供应商优先，用于低谷期多用按峰谷计费的额度，不越过更早到期的账号。
-// options.freeAccounts 列出有每日限额、用尽不亏的免费账号供应商（默认 workbuddy-ai）。
-//       这类账号没有到期压力，峰价时排到队首替代最贵的付费请求，谷价时压到队尾，
-//       把有限的免费额度留到峰价用；16h 内临期保护账号仍排在它前面。
+// options.freeModels 列出限时免费的「请求组 + 账号渠道」：
+//   [{ "pool": "group/auto-deepseek-v4-1-flash", "provider": "workbuddy-ai",
+//      "until": "2026-12-14T16:00:00Z" }]
+//   命中时峰价进第一梯队替代最贵付费，谷价压到队尾，把有限免费额度留到峰价；
+//   until 到期后自动按收费处理，回到原来的到期排序。临时性免费必须显式配置，
+//   不再按 provider 一刀切，避免同渠道的收费模型被误置顶。
 // 数据面：seatJSON 只有 9 个字段（soon 只说何时重置、不说烧它消耗什么），
 //   故由 sync-expiry.hooks.js 定时把 /v1/magpie/quotas 的全量窗口账本注入 AUTO_BOOK：
 //   真实失效批次（runsOutAt/runsOut）自动升档；计数器型短窗仍靠 FIXES 跳过。
@@ -31,18 +34,27 @@ const SMALL_WINDOW_MS = 24 * 3600 * 1000; // 带 o 且 24h 内到期的批次算
 const GLOBAL_PEAK_WINDOW = { days: [1, 2, 3, 4, 5], windows: [['09:00', '12:00'], ['14:00', '18:00']] };
 const WORKBUDDY_PEAK_WINDOW = { days: [0, 1, 2, 3, 4, 5, 6], windows: [['08:30', '22:00']] };
 const TZ8_MS = 8 * 3600 * 1000; // UTC+8 偏移
-const DEFAULT_FREE_ACCOUNTS = ['workbuddy-ai'];
 // 前缀边界匹配：workbuddy 不能误伤 workbuddy-ai；key 为前缀本身或前缀后跟 @/: 才算命中
 function prefixHit(key, prefix) {
   if (typeof key !== 'string' || typeof prefix !== 'string' || !prefix) return false;
   if (key === prefix) return true;
   return key.indexOf(prefix) === 0 && (key[prefix.length] === '@' || key[prefix.length] === '/');
 }
-// 免费账号：有每日限额但不消耗付费额度，峰价优先用掉、谷价压后留到峰价。
-function isFreeAccount(key, freeList) {
-  if (!Array.isArray(freeList)) return false;
-  for (let i = 0; i < freeList.length; i++) {
-    if (prefixHit(key, freeList[i])) return true;
+// 限时免费判定：按请求组(pool) + 账号渠道(key 的 provider 段)匹配，带 until 自动过期。
+// pool 形如 "group/auto-deepseek-v4-1-flash"；provider 取 seat key 的首段。
+function isFreeSeat(pool, key, freeModels, now) {
+  if (!Array.isArray(freeModels) || !freeModels.length) return false;
+  const provider = typeof key === 'string' ? key.split('@')[0].split('/')[0] : '';
+  for (let i = 0; i < freeModels.length; i++) {
+    const m = freeModels[i];
+    if (!m || typeof m !== 'object') continue;
+    if (m.pool && String(pool) !== String(m.pool)) continue;
+    if (m.provider && provider !== String(m.provider)) continue;
+    if (m.until) {
+      const t = Date.parse(m.until);
+      if (!isNaN(t) && now > t) continue; // 过期后按收费处理
+    }
+    return true;
   }
   return false;
 }
@@ -183,7 +195,7 @@ export const strategies = {
     // 峰谷价供应商清单：无 options 时用 magpie 官方 4 类 + 单独维护的 workbuddy
     const peakList = Array.isArray(cfg.peakPricing) ? cfg.peakPricing :
       ['deepseek', 'commandcode', 'opencode-go', 'ollama-cloud', 'workbuddy'];
-    const freeList = Array.isArray(cfg.freeAccounts) ? cfg.freeAccounts : DEFAULT_FREE_ACCOUNTS;
+    const freeModels = Array.isArray(cfg.freeModels) ? cfg.freeModels : [];
     let localDay = -1; let localMin = -1;
     if (now > 0) {
       try {
@@ -315,14 +327,14 @@ export const strategies = {
       //   2 谷价用无峰谷账号
       //   3 峰价用峰谷账号（最贵，最该排后）
       //   4 谷价时的小窗口（留到峰价用最划算，压到队尾）
-      const free = isFreeAccount(key, freeList);
+      const free = isFreeSeat(pool, s.key, freeModels, now);
       let peakRank;
       if (protect) peakRank = 0; // 临期保护：无视峰谷，按到期优先
       else if (free && peakNow) peakRank = 0; // 峰价免费账号：成本 0，替代最贵付费
       else if (peakNow) peakRank = peak ? 3 : 1; // 峰价：无峰谷账号优先
       else peakRank = peak ? 0 : (smallWindow ? 4 : 2); // 谷价：峰谷账号优先，小窗口压后
-      // 免费账号没有到期压力：峰价进第一梯队替代最贵付费，谷价压到 spent 之前，
-      // 把每日限额留到峰价用。临期保护账号仍在它前面。
+      // 限时免费席位按请求组 + 渠道判定，until 到期自动回退到收费排序：
+      // 峰价进第一梯队替代最贵付费，谷价压到 spent 之前，把免费额度留到峰价。
       const tier = free ? (peakNow ? 0 : 2) : (group === 2 ? 3 : group);
       rank.push({ i: i, group: group, tier: tier, free: free, soon: soonMin, day8: day8, credit: sortIsCredit,
         weak: sortIsWeak, defer: defer, peak: peak, used: typeof s.used === 'number' ? s.used : 0,
