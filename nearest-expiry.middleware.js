@@ -11,6 +11,10 @@
 //       不再为 workbuddy 单设每天 08:30-22:00 的例外。
 // options.peakPricing 列出有峰谷价的供应商（默认官方 4 类 + workbuddy）；同刻到期时
 //       这类供应商优先，用于低谷期多用按峰谷计费的额度，不越过更早到期的账号。
+// options.paceBufferDays 控制 7d 订阅池的进度追赶：当剩余天数不足以按匀速烧完
+//       剩余额度（差超过 paceBufferDays 天）时，账号进入进度落后提权，等同临期保护
+//       跨档先烧，但真正的 16h 临期保护优先于它。只对 seat.usedWindow 标明 7 days
+//       的订阅池生效，默认缓冲 1 天；设为负数可关闭。
 // options.freeModels 列出限时免费的「请求组 + 账号渠道」：
 //   [{ "pool": "group/auto-deepseek-v4-1-flash", "provider": "workbuddy-ai",
 //      "until": "2026-12-14T16:00:00Z" }]
@@ -31,6 +35,8 @@ const BAND_MS = 5 * 60 * 1000; // 到期时间相差 5 分钟内视作同一档�
 const NEAR_DUE_MS = 16 * 3600 * 1000; // 距到期不足 16h 的有峰谷账号无视峰谷、按到期优先烧
 const SMALL_WINDOW_MS = 24 * 3600 * 1000; // 带 o 且 24h 内到期的批次算小窗口，与 d 签到窗同等待遇
 const DUE_BAND_MS = 3 * 86400 * 1000; // 到期分档宽度：跨档按到期优先，档内才比峰谷偏好
+const PACE_WINDOW_MS = 7 * 86400 * 1000; // 订阅池进度追赶的周期长度（7d 窗）
+const DEFAULT_PACE_BUFFER_DAYS = 1; // 匀速烧不完的缓冲天数，越小越早提权
 // 峰价口径：所有账号统一工作日 09:00-12:00、14:00-18:00（opencode-go 口径）。
 const GLOBAL_PEAK_WINDOW = { days: [1, 2, 3, 4, 5], windows: [['09:00', '12:00'], ['14:00', '18:00']] };
 const TZ8_MS = 8 * 3600 * 1000; // UTC+8 偏移
@@ -192,6 +198,8 @@ export const strategies = {
     const timeRules = Array.isArray(cfg.timeRules) ? cfg.timeRules : [];
     const deferDueDays = typeof cfg.deferDueDays === 'number' ? cfg.deferDueDays : 4;
     const dueBandMs = typeof cfg.dueBandDays === 'number' ? cfg.dueBandDays * 86400 * 1000 : DUE_BAND_MS;
+    const paceBufferMs = typeof cfg.paceBufferDays === 'number' ?
+      cfg.paceBufferDays * 86400 * 1000 : DEFAULT_PACE_BUFFER_DAYS * 86400 * 1000;
     // 峰谷价供应商清单：无 options 时用 magpie 官方 4 类 + 单独维护的 workbuddy
     const peakList = Array.isArray(cfg.peakPricing) ? cfg.peakPricing :
       ['deepseek', 'commandcode', 'opencode-go', 'ollama-cloud', 'workbuddy'];
@@ -335,10 +343,26 @@ export const strategies = {
       else peakRank = peak ? 0 : (smallWindow ? 4 : 2); // 谷价：峰谷账号优先，小窗口压后
       // 限时免费席位按请求组 + 渠道判定，until 到期自动回退到收费排序：
       // 峰价进第一梯队替代最贵付费，谷价压到 spent 之前，把免费额度留到峰价。
+      // 7d 订阅池进度追赶：seat 明确标 usedWindow="7 days" 时，used 是该池的使用百分比。
+      // 匀速所需天数 = 剩余额度比例×7，剩余天数不够且差超过缓冲就提权；
+      // lagScore 越大越落后，多个落后账号按它排序（同分按到期）。
+      let paceLag = false;
+      let lagScore = 0;
+      if (paceBufferMs >= 0 && s.usedWindow === '7 days' && typeof s.used === 'number' &&
+          typeof s.usedRenews === 'string' && now > 0) {
+        const end = Date.parse(s.usedRenews);
+        if (Number.isFinite(end)) {
+          const remainingDays = (end - now) / 86400000;
+          const remainingRatio = Math.max(0, 1 - s.used / 100);
+          const needDays = remainingRatio * (PACE_WINDOW_MS / 86400000);
+          const score = needDays - remainingDays - (paceBufferMs / 86400000);
+          if (remainingDays > 0 && score > 0) { paceLag = true; lagScore = score; }
+        }
+      }
       const tier = free ? (peakNow ? 0 : 2) : (group === 2 ? 3 : group);
       rank.push({ i: i, group: group, tier: tier, free: free, soon: soonMin, day8: day8, credit: sortIsCredit,
         weak: sortIsWeak, defer: defer, peak: peak, used: typeof s.used === 'number' ? s.used : 0,
-        protect: protect, peakRank: peakRank, key: key });
+        protect: protect, paceLag: paceLag, lagScore: lagScore, peakRank: peakRank, key: key });
     }
     // 到期分档：以全局最早到期为基准，每 dueBandMs 一档。跨档一律早到期优先，
     // 避免谷价时峰谷偏好把所有有峰谷账号顶到远期账号之前、浪费更早作废的额度；
@@ -358,6 +382,9 @@ export const strategies = {
     rank.sort((a, b) => {
       if (a.tier !== b.tier) return a.tier - b.tier;
       if (a.protect !== b.protect) return a.protect ? -1 : 1; // 临期保护：无视峰谷，先烧
+      // 进度落后提权：仅次于真正的 16h 临期保护，跨到期档先烧；多个落后账号按落后程度排
+      if (a.paceLag !== b.paceLag) return a.paceLag ? -1 : 1;
+      if (a.paceLag && a.lagScore !== b.lagScore) return b.lagScore - a.lagScore;
       if (a.dueBand !== b.dueBand) return a.dueBand - b.dueBand; // 跨档：早到期的先烧
       if (a.peakRank !== b.peakRank) return a.peakRank - b.peakRank; // 档内：峰谷时段偏好
       if (a.defer !== b.defer) return a.defer ? 1 : -1; // 时段降权：非降权者优先
@@ -376,7 +403,7 @@ export const strategies = {
     // 进行：同日积分类优先(day8/credit)、同刻 7d 弱窗让位(weak)、峰谷价优先(peak)
     // 都比分钟级差异更重要，不能被轮换顶掉。
     // 用 key 作锚点并区分这些维度，容忍候选增减，也避免不同子组的轮换状态互相干扰。
-    const normal = rank.filter((r) => r.group === 0 && !r.defer);
+    const normal = rank.filter((r) => r.group === 0 && !r.defer && !r.paceLag);
     if (normal.length > 1) {
       const lead = normal[0];
       const t0 = lead.soon;
