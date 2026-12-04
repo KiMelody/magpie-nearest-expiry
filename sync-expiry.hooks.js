@@ -114,21 +114,102 @@ async function fetchQuotas() {
   } catch (e) { log(`quotas fetch failed: ${e.message}`); return null; }
 }
 
-// codearts 的作废批次与月度窗合并：先按作废量阈值过滤，再去重。
-// 总积分(out=remaining)与基础积分包共用 resetsAt，若总积分尾量低于阈值却先参与
-// 去重，会挤掉同刻的有效候选，随后自己又被阈值过滤，导致该账号写成 x 占位。
-export function mergeCodeartsWindows(batches, monthly) {
-  const merged = [
-    ...batches.map((w) => ({ at: w.runsOutAt, out: w.runsOut })),
-    ...monthly.map((w) => ({ at: w.resetsAt, out: w.remaining })),
-  ].filter((c) => c.out === undefined || Number(c.out) >= MIN_RUNSOUT);
-  const out = [];
-  for (const c of merged) {
-    const dup = out.findIndex((x) => x.at === c.at);
-    if (dup < 0) { out.push(c); continue; }
-    if (c.out !== undefined && out[dup].out === undefined) out[dup] = c;
+// 把窗口按 provider 语义映射成统一候选。各分支只负责「这个窗口是什么类型」，
+// 之后的阈值过滤、去重、账本签名由 windowsToRows 统一处理，所有 provider 同一套规则。
+// 候选字段：at 到期时刻；out 作废量（有值即 o）；weak/daily/subscription 为语义标记。
+export function windowsToCandidates(p, windows) {
+  const name = (w) => String((w && w.name) || '');
+  if (p.provider === 'codearts') {
+    // 0.3.25 起厂商把 runsOutAt/runsOut 挪到「总积分」上，分项桶只作 aside。
+    // 月度「总积分/基础积分包」当月用完即作废（用户确认），按作废余额处理：
+    // 用 resetsAt 作到期键、remaining 当作废量(o)，让它进第一档优先烧。
+    // 同时保留对 runsOutAt 真批次的识别（若插件版本又变化）。
+    const monthly = windows.filter((w) => w &&
+        (w.name === '总积分' || w.name === '基础积分包') &&
+        w.resetsAt && Number(w.remaining) > 0);
+    const batches = windows.filter((w) => w &&
+        (w.name === '赠送积分包' || w.name === '按需积分包' || w.name === '总积分') &&
+        w.runsOutAt && Number(w.runsOut) >= MIN_RUNSOUT && Number(w.remaining) > 0);
+    return [
+      ...batches.map((w) => ({ at: w.runsOutAt, out: w.runsOut })),
+      ...monthly.map((w) => ({ at: w.resetsAt, out: w.remaining })),
+    ];
   }
-  return out;
+  // opencode-go 的月窗剩余不足 20% 时剔除周窗排序键：周窗是重置型（到点刷新），
+  // 但把账号顶到第一档会提前烧掉月窗余额；此时让位给真正临期作废的账号。
+  // 月窗重置后 remaining 回到 100%，规则自动失效。
+  const monthWindow = p.provider === 'opencode-go' &&
+    windows.find((w) => w && /month/i.test(name(w)));
+  const skipWeekly = !!monthWindow && Number(monthWindow.remaining) <= 20;
+  return windows
+    .filter((w) => {
+      if (!w || !(w.runsOutAt || w.resetsAt)) return false;
+      const n = name(w);
+      if (SHORT_WINDOW.test(n)) return false;
+      if (skipWeekly && /7\s*days/i.test(n)) return false;
+      // 烧完（remaining=0）的重置窗没有可消耗的额度，按耗尽处理，写 x 占位；
+      // 每日签到额度烧完后同理，不再占第一档。
+      if (!w.runsOutAt && Number(w.remaining) === 0) return false;
+      return true;
+    })
+    .map((w) => {
+      const n = name(w);
+      // opencode-go Month 当月作废（用户确认），用 remaining 当作废量(o)，
+      // 让它进第一档优先烧；7 days 标记为 weak，同刻到期时排其他供应商后。
+      const isMonth = p.provider === 'opencode-go' && /^month$/i.test(n);
+      const is7d = p.provider === 'opencode-go' && /7\s*days/i.test(n);
+      const daily = !w.runsOutAt && DAILY_WINDOW.test(n) && Number(w.remaining) > 0;
+      // 订阅制窗（opencode-go/opendesign 等，remaining 是百分比、无 unit）
+      // 的额度不用就是亏：尾量也进排序，豁免 MIN_RUNSOUT 阈值。
+      // 积分类窗（积分/credits/points）仍有绝对量阈值；签到窗(d)按作废处理，不算订阅制。
+      const subscription = !w.runsOutAt && !w.unit && !daily;
+      return {
+        at: w.runsOutAt || w.resetsAt,
+        out: w.runsOutAt ? w.runsOut : (isMonth ? w.remaining : undefined),
+        weak: is7d ? 1 : undefined,
+        subscription: subscription || undefined,
+        daily,
+      };
+    });
+}
+
+// 所有 provider 共用的账本构建：先按作废量阈值过滤，再去重，最后做整数化与持久化签名。
+// 关键顺序：阈值过滤必须在去重之前，否则同刻的低价值尾量会占据去重名额、挤掉有效候选，
+// 随后自己又被过滤，导致该账号一个窗口都不剩、写成 x 占位。
+export function windowsToRows(candidates, now) {
+  const rows = [];
+  for (const c of candidates) {
+    const ms = Date.parse(c.at);
+    if (!Number.isFinite(ms)) continue;
+    const dt = ms - now;
+    if (dt > MAX_MS) continue;
+    const o = c.out === undefined ? undefined : Number(c.out);
+    // 订阅制窗豁免 MIN_RUNSOUT：百分比尾量（如 opencode-go Month 剩 5%）
+    // 也是已付费额度，不用就亏；积分类窗仍按绝对量阈值过滤无价值尾量。
+    if (o !== undefined && Number.isFinite(o) && o < MIN_RUNSOUT && !c.subscription) continue;
+    // 真失效批次(o)与每日签到窗(d)豁免 MIN_MS：临近失效时仍要保留，
+    // 否则会从账本消失。重置型短窗仍需过 2h 保护，避免计数器/速率窗抢排序。
+    if (dt < MIN_MS && !c.daily && (o === undefined || !Number.isFinite(o))) continue;
+    const row = { r: ms };
+    if (o !== undefined && Number.isFinite(o)) row.o = Math.round(o * 100) / 100;
+    if (c.daily) row.d = 1;
+    if (c.weak) row.w = 1;
+    if (c.subscription) row.s = 1;
+    rows.push(row);
+  }
+  // 没有会作废/会到期的窗口时显式写耗尽占位：保持账本命中（屏蔽 seat 里
+  // 滞后的 soon/lapse），但不给排序用的到期时间，账号回落到后段。
+  if (!rows.length) return [{ x: 1 }];
+  // 同一时刻的重复批次去重，优先保留信息量更大的记录；r 对齐到 5 分钟、o 取整
+  const weight = (r) => (r.d ? 2 : 0) + (r.o !== undefined ? 1 : 0);
+  const byTime = new Map();
+  for (const row of rows) {
+    row.r = Math.floor(row.r / ROUND_MS) * ROUND_MS;
+    if (row.o !== undefined) row.o = Math.round(row.o);
+    const prev = byTime.get(row.r);
+    if (!prev || weight(row) > weight(prev)) byTime.set(row.r, row);
+  }
+  return [...byTime.values()].sort((a, b) => a.r - b.r).slice(0, 12);
 }
 
 async function sync() {
@@ -144,91 +225,10 @@ async function sync() {
     seen.add(p.provider);
     const key = first || !p.user ? p.provider : `${p.provider}@${p.user}`;
     const windows = p.windows || [];
-    let candidates;
-    if (p.provider === 'codearts') {
-      // 0.3.25 起厂商把 runsOutAt/runsOut 挪到「总积分」上，分项桶只作 aside。
-      // 月度「总积分/基础积分包」当月用完即作废（用户确认），按作废余额处理：
-      // 用 resetsAt 作到期键、remaining 当作废量(o)，让它进第一档优先烧。
-      // 同时保留对 runsOutAt 真批次的识别（若插件版本又变化）。
-      const monthly = windows.filter((w) => w &&
-          (w.name === '总积分' || w.name === '基础积分包') &&
-          w.resetsAt && Number(w.remaining) > 0);
-      const batches = windows.filter((w) => w &&
-          (w.name === '赠送积分包' || w.name === '按需积分包' || w.name === '总积分') &&
-          w.runsOutAt && Number(w.runsOut) >= MIN_RUNSOUT && Number(w.remaining) > 0);
-      // 先按作废量阈值过滤，再去重，避免总积分尾量挤掉同刻的有效基础积分包。
-      candidates = mergeCodeartsWindows(batches, monthly);
-    } else {
-      // opencode-go 的月窗剩余不足 20% 时剔除周窗排序键：周窗是重置型（到点刷新），
-      // 但把账号顶到第一档会提前烧掉月窗余额；此时让位给真正临期作废的账号。
-      // 月窗重置后 remaining 回到 100%，规则自动失效。
-      const monthWindow = p.provider === 'opencode-go' &&
-        windows.find((w) => w && /month/i.test(String(w.name || '')));
-      const skipWeekly = !!monthWindow && Number(monthWindow.remaining) <= 20;
-      candidates = windows
-        .filter((w) => {
-          if (!w || !(w.runsOutAt || w.resetsAt)) return false;
-          const name = String(w.name || '');
-          if (SHORT_WINDOW.test(name)) return false;
-          if (skipWeekly && /7\s*days/i.test(name)) return false;
-          // 烧完（remaining=0）的重置窗没有可消耗的额度，按耗尽处理，写 x 占位；
-          // 每日签到额度烧完后同理，不再占第一档。
-          if (!w.runsOutAt && Number(w.remaining) === 0) return false;
-          return true;
-        })
-        .map((w) => {
-          const name = String(w.name || '');
-          // opencode-go Month 当月作废（用户确认），用 remaining 当作废量(o)，
-          // 让它进第一档优先烧；7 days 标记为 weak，同刻到期时排其他供应商后。
-          const isMonth = p.provider === 'opencode-go' && /^month$/i.test(name);
-          const is7d = p.provider === 'opencode-go' && /7\s*days/i.test(name);
-          const daily = !w.runsOutAt && DAILY_WINDOW.test(name) && Number(w.remaining) > 0;
-          // 订阅制窗（opencode-go/opendesign 等，remaining 是百分比、无 unit）
-          // 的额度不用就是亏：尾量也进排序，豁免 MIN_RUNSOUT 阈值。
-          // 积分类窗（积分/credits/points）仍有绝对量阈值；签到窗(d)按作废处理，不算订阅制。
-          const subscription = !w.runsOutAt && !w.unit && !daily;
-          return {
-            at: w.runsOutAt || w.resetsAt,
-            out: w.runsOutAt ? w.runsOut : (isMonth ? w.remaining : undefined),
-            weak: is7d ? 1 : undefined,
-            subscription: subscription || undefined,
-            daily,
-          };
-        });
-    }
-    const rows = [];
-    for (const c of candidates) {
-      const ms = Date.parse(c.at);
-      if (!Number.isFinite(ms)) continue;
-      const dt = ms - now;
-      if (dt > MAX_MS) continue;
-      const o = c.out === undefined ? undefined : Number(c.out);
-      // 订阅制窗豁免 MIN_RUNSOUT：百分比尾量（如 opencode-go Month 剩 5%）
-      // 也是已付费额度，不用就亏；积分类窗仍按绝对量阈值过滤无价值尾量。
-      if (o !== undefined && Number.isFinite(o) && o < MIN_RUNSOUT && !c.subscription) continue;
-      // 真失效批次(o)与每日签到窗(d)豁免 MIN_MS：临近失效时仍要保留，
-      // 否则会从账本消失。重置型短窗仍需过 2h 保护，避免计数器/速率窗抢排序。
-      if (dt < MIN_MS && !c.daily && (o === undefined || !Number.isFinite(o))) continue;
-      const row = { r: ms };
-      if (o !== undefined && Number.isFinite(o)) row.o = Math.round(o * 100) / 100;
-      if (c.daily) row.d = 1;
-      if (c.weak) row.w = 1;
-      if (c.subscription) row.s = 1;
-      rows.push(row);
-    }
-    // 没有会作废/会到期的窗口时显式写耗尽占位：保持账本命中（屏蔽 seat 里
-    // 滞后的 soon/lapse），但不给排序用的到期时间，账号回落到后段。
-    if (!rows.length) { book[key] = [{ x: 1 }]; continue; }
-    // 同一时刻的重复批次去重，优先保留信息量更大的记录；r 对齐到 5 分钟、o 取整
-    const weight = (r) => (r.d ? 2 : 0) + (r.o !== undefined ? 1 : 0);
-    const byTime = new Map();
-    for (const row of rows) {
-      row.r = Math.floor(row.r / ROUND_MS) * ROUND_MS;
-      if (row.o !== undefined) row.o = Math.round(row.o);
-      const prev = byTime.get(row.r);
-      if (!prev || weight(row) > weight(prev)) byTime.set(row.r, row);
-    }
-    book[key] = [...byTime.values()].sort((a, b) => a.r - b.r).slice(0, 12);
+    // 两边走同一条流水线：provider 语义只在 windowsToCandidates 里体现，
+    // 阈值过滤、去重、签名全部由 windowsToRows 统一处理。
+    const candidates = windowsToCandidates(p, windows);
+    book[key] = windowsToRows(candidates, now);
   }
   const lines = Object.keys(book).sort().map((k) => `  ${JSON.stringify(k)}: ${JSON.stringify(book[k])},`);
   // 空响应守卫：0 个有效账号时不写账本，避免一次刷新失败把已有账本清空。
