@@ -114,6 +114,23 @@ async function fetchQuotas() {
   } catch (e) { log(`quotas fetch failed: ${e.message}`); return null; }
 }
 
+// codearts 的作废批次与月度窗合并：先按作废量阈值过滤，再去重。
+// 总积分(out=remaining)与基础积分包共用 resetsAt，若总积分尾量低于阈值却先参与
+// 去重，会挤掉同刻的有效候选，随后自己又被阈值过滤，导致该账号写成 x 占位。
+export function mergeCodeartsWindows(batches, monthly) {
+  const merged = [
+    ...batches.map((w) => ({ at: w.runsOutAt, out: w.runsOut })),
+    ...monthly.map((w) => ({ at: w.resetsAt, out: w.remaining })),
+  ].filter((c) => c.out === undefined || Number(c.out) >= MIN_RUNSOUT);
+  const out = [];
+  for (const c of merged) {
+    const dup = out.findIndex((x) => x.at === c.at);
+    if (dup < 0) { out.push(c); continue; }
+    if (c.out !== undefined && out[dup].out === undefined) out[dup] = c;
+  }
+  return out;
+}
+
 async function sync() {
   const data = await fetchQuotas();
   if (!data || !Array.isArray(data.data)) return;
@@ -139,18 +156,8 @@ async function sync() {
       const batches = windows.filter((w) => w &&
           (w.name === '赠送积分包' || w.name === '按需积分包' || w.name === '总积分') &&
           w.runsOutAt && Number(w.runsOut) >= MIN_RUNSOUT && Number(w.remaining) > 0);
-      const merged = [
-        ...batches.map((w) => ({ at: w.runsOutAt, out: w.runsOut })),
-        ...monthly.map((w) => ({ at: w.resetsAt, out: w.remaining })),
-      ];
-      // 同一到期时刻去重（总积分可能同时带 runsOutAt 与 resetsAt），
-      // 优先保留带作废量 out 的那条。
-      candidates = [];
-      for (const c of merged) {
-        const dup = candidates.findIndex((x) => x.at === c.at);
-        if (dup < 0) { candidates.push(c); continue; }
-        if (c.out !== undefined && candidates[dup].out === undefined) candidates[dup] = c;
-      }
+      // 先按作废量阈值过滤，再去重，避免总积分尾量挤掉同刻的有效基础积分包。
+      candidates = mergeCodeartsWindows(batches, monthly);
     } else {
       // opencode-go 的月窗剩余不足 20% 时剔除周窗排序键：周窗是重置型（到点刷新），
       // 但把账号顶到第一档会提前烧掉月窗余额；此时让位给真正临期作废的账号。
