@@ -102,6 +102,11 @@ function peakHourFor(local) {
   if (local.day < 0) return false;
   return inWindow(local, GLOBAL_PEAK_WINDOW);
 }
+// 是否启用峰谷规则：仅工作日（周一至周五）。周末全天视为无峰谷，
+// 停用峰谷偏好、免费额度置顶，按到期统一排序。
+function peakActiveFor(local) {
+  return local.day >= 1 && local.day <= 5;
+}
 // 按 pool 记住档内上一次选中的 key；模块常驻，热重载会清零（额度数据变了本就该重排）。
 const cursors = {};
 const FIXES = [
@@ -329,8 +334,9 @@ export const strategies = {
       const remain = soonMin > 0 && now > 0 ? soonMin - now : Infinity;
       const protect = remain <= NEAR_DUE_MS; // 临期保护：无视峰谷，按到期优先
       const peakNow = peakHourFor(local); // 当前是否峰价时段（所有账号统一口径）
+      const peakActive = peakActiveFor(local); // 周末停用峰谷规则，统一按到期排序
       // peakRank 越小越优先，用统一四级尺度反映"当前用这个账号划不划算"：
-      //   0 谷价用峰谷账号（最省）/ 临期保护（无视峰谷）
+      //   0 谷价用峰谷账号（最省）/ 临期保护（无视峰谷）/ 周末统一
       //   1 峰价用无峰谷账号
       //   2 谷价用无峰谷账号
       //   3 峰价用峰谷账号（最贵，最该排后）
@@ -338,6 +344,7 @@ export const strategies = {
       const free = isFreeSeat(pool, s.key, freeModels, now);
       let peakRank;
       if (protect) peakRank = 0; // 临期保护：无视峰谷，按到期优先
+      else if (!peakActive) peakRank = 0; // 周末：停用峰谷偏好，所有账号一视同仁
       else if (free && peakNow) peakRank = 0; // 峰价免费账号：成本 0，替代最贵付费
       else if (peakNow) peakRank = peak ? 3 : 1; // 峰价：无峰谷账号优先
       else peakRank = peak ? 0 : (smallWindow ? 4 : 2); // 谷价：峰谷账号优先，小窗口压后
@@ -359,10 +366,11 @@ export const strategies = {
           if (remainingDays > 0 && score > 0) { paceLag = true; lagScore = score; }
         }
       }
-      const tier = free ? (peakNow ? 0 : 2) : (group === 2 ? 3 : group);
+      // 周末停用峰谷规则时，免费额度账号（每天刷新、活动到 until）置顶，优先把免费额度用掉。
+      const tier = free ? (peakNow || !peakActive ? 0 : 2) : (group === 2 ? 3 : group);
       rank.push({ i: i, group: group, tier: tier, free: free, soon: soonMin, day8: day8, credit: sortIsCredit,
         weak: sortIsWeak, defer: defer, peak: peak, used: typeof s.used === 'number' ? s.used : 0,
-        protect: protect, paceLag: paceLag, lagScore: lagScore, peakRank: peakRank, key: key });
+        protect: protect, paceLag: paceLag, lagScore: lagScore, peakRank: peakRank, peakActive: peakActive, key: key });
     }
     // 到期分档：以全局最早到期为基准，每 dueBandMs 一档。跨档一律早到期优先，
     // 避免谷价时峰谷偏好把所有有峰谷账号顶到远期账号之前、浪费更早作废的额度；
@@ -374,8 +382,8 @@ export const strategies = {
     }
     for (let i = 0; i < rank.length; i++) {
       const s = rank[i].soon;
-      // 限时免费命中且峰价：不受到期分档限制，确保压过所有付费账号；
-      // 谷价时相反，给一个极大档让它压到后段。
+      // 限时免费命中且峰价或周末：不受到期分档限制，确保压过所有付费账号；
+      // 仅工作日谷价时相反，给一个极大档让它压到后段，把免费额度留到峰价。
       if (rank[i].free) rank[i].dueBand = rank[i].tier === 0 ? -1 : 1000000;
       else rank[i].dueBand = s > 0 ? Math.floor((s - minSoon) / dueBandMs) : 1000000;
     }
@@ -393,7 +401,7 @@ export const strategies = {
       }
       if (a.soon !== b.soon) return a.soon - b.soon; // 精确到期时刻升序
       if (a.soon > 0 && a.weak !== b.weak) return a.weak ? 1 : -1; // 同刻：7d 弱窗让位其他供应商
-      if (a.soon > 0 && a.peak !== b.peak) return a.peak ? -1 : 1; // 同刻：有峰谷价者优先（低谷省钱）
+      if (a.soon > 0 && a.peakActive && a.peak !== b.peak) return a.peak ? -1 : 1; // 同刻：有峰谷价者优先（低谷省钱；周末停用）
       if (a.soon > 0 && a.used !== b.used) return b.used - a.used; // 同刻：快用完的先烧
       return a.i - b.i;
     });
@@ -409,11 +417,11 @@ export const strategies = {
       const t0 = lead.soon;
       const rot = normal.filter((r) => r.soon >= t0 && r.soon - t0 <= BAND_MS &&
         r.day8 === lead.day8 && r.credit === lead.credit &&
-        r.weak === lead.weak && r.peak === lead.peak &&
+        r.weak === lead.weak && (!r.peakActive || r.peak === lead.peak) &&
         r.protect === lead.protect && r.peakRank === lead.peakRank &&
         r.dueBand === lead.dueBand);
       if (rot.length > 1) {
-        const p = `${typeof pool === 'string' ? pool : ''}|${lead.peak ? 'p' : 'n'}|` +
+        const p = `${typeof pool === 'string' ? pool : ''}|${lead.peakActive && lead.peak ? 'p' : 'n'}|` +
           `${lead.credit ? 'c' : 'f'}|${lead.weak ? 'w' : 's'}|${lead.day8}|` +
           `${lead.protect ? 't' : '-'}|${lead.peakRank}|${lead.dueBand}`;
         const last = cursors[p];
