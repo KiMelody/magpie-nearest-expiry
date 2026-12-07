@@ -18,9 +18,9 @@
 // options.freeModels 列出限时免费的「请求组 + 账号渠道」：
 //   [{ "pool": "group/auto-deepseek-v4-1-flash", "provider": "workbuddy-ai",
 //      "until": "2026-12-14T16:00:00Z" }]
-//   命中时峰价进第一梯队替代最贵付费，谷价压到队尾，把有限免费额度留到峰价；
-//   until 到期后自动按收费处理，回到原来的到期排序。临时性免费必须显式配置，
-//   不再按 provider 一刀切，避免同渠道的收费模型被误置顶。
+//   命中时工作日 9 点以后、峰价与周末进第一梯队替代最贵付费，仅工作日凌晨 0-9 点
+//   压到队尾把免费额度留到白天；until 到期后自动按收费处理，回到原来的到期排序。
+//   临时性免费必须显式配置，不再按 provider 一刀切，避免同渠道的收费模型被误置顶。
 // 数据面：seatJSON 只有 9 个字段（soon 只说何时重置、不说烧它消耗什么），
 //   故由 sync-expiry.hooks.js 定时把 /v1/magpie/quotas 的全量窗口账本注入 AUTO_BOOK：
 //   真实失效批次（runsOutAt/runsOut）自动升档；计数器型短窗仍靠 FIXES 跳过。
@@ -366,9 +366,19 @@ export const strategies = {
           if (remainingDays > 0 && score > 0) { paceLag = true; lagScore = score; }
         }
       }
-      // 周末停用峰谷规则时，免费额度账号（每天刷新、活动到 until）置顶，优先把免费额度用掉。
-      const tier = free ? (peakNow || !peakActive ? 0 : 2) : (group === 2 ? 3 : group);
-      rank.push({ i: i, group: group, tier: tier, free: free, soon: soonMin, day8: day8, credit: sortIsCredit,
+      // 限时免费账号按时段分三态：
+      //   defer  工作日谷价 0-9 点：压后，睡眠时段把额度留到白天
+      //   normal 工作日谷价 12-14 点：正常排序，不置顶也不压后，把额度留到 14 点峰价替代最贵付费
+      //   top    其余（峰价、工作日 18-24 谷价、周末）：置顶，优先用掉每天刷新的免费额度
+      let freeMode = 'top';
+      if (free && peakActive && !peakNow) {
+        if (local.min >= 0 && local.min < 9 * 60) freeMode = 'defer';
+        else if (local.min >= 12 * 60 && local.min < 14 * 60) freeMode = 'normal';
+      }
+      // normal 模式（工作日 12-14 谷价）下免费账号按普通账号走，完全不享受免费特殊层。
+      const freeSpecial = free && freeMode !== 'normal';
+      const tier = freeSpecial ? (freeMode === 'defer' ? 2 : 0) : (group === 2 ? 3 : group);
+      rank.push({ i: i, group: group, tier: tier, free: free, freeSpecial: freeSpecial, soon: soonMin, day8: day8, credit: sortIsCredit,
         weak: sortIsWeak, defer: defer, peak: peak, used: typeof s.used === 'number' ? s.used : 0,
         protect: protect, paceLag: paceLag, lagScore: lagScore, peakRank: peakRank, peakActive: peakActive, key: key });
     }
@@ -382,9 +392,10 @@ export const strategies = {
     }
     for (let i = 0; i < rank.length; i++) {
       const s = rank[i].soon;
-      // 限时免费命中且峰价或周末：不受到期分档限制，确保压过所有付费账号；
-      // 仅工作日谷价时相反，给一个极大档让它压到后段，把免费额度留到峰价。
-      if (rank[i].free) rank[i].dueBand = rank[i].tier === 0 ? -1 : 1000000;
+      // 限时免费命中且 tier=0（峰价/周末/工作日上午以后）：不受到期分档限制，压过所有付费账号；
+      // 工作日凌晨 0-9 点的谷价相反，给一个极大档压到后段，把免费额度留到白天。
+      // 工作日 12-14 谷价的 normal 模式不参与，按普通账号的到期数据排序。
+      if (rank[i].freeSpecial) rank[i].dueBand = rank[i].tier === 0 ? -1 : 1000000;
       else rank[i].dueBand = s > 0 ? Math.floor((s - minSoon) / dueBandMs) : 1000000;
     }
     rank.sort((a, b) => {
