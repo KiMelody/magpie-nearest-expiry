@@ -135,6 +135,14 @@ export function windowsToCandidates(p, windows) {
       ...monthly.map((w) => ({ at: w.resetsAt, out: w.remaining })),
     ];
   }
+  // 书生端砚：5h/7d 窗额度极宽松（用量不足 0.1%），实际限制是整账号的「每月免费基础包」
+  // 墨点额度，当月用不完即作废。只保留带 runsOutAt 的作废包作为排序键，
+  // 5h/7d 重置窗不进账本，避免它们抢第一档排序键、也避免 paceLag 误判。
+  if (p.provider === 'intern-inkstone') {
+    return windows
+      .filter((w) => w && w.runsOutAt && Number(w.runsOut) >= MIN_RUNSOUT && Number(w.remaining) > 0)
+      .map((w) => ({ at: w.runsOutAt, out: w.runsOut }));
+  }
   // opencode-go 的月窗剩余不足 20% 时剔除周窗排序键：周窗是重置型（到点刷新），
   // 但把账号顶到第一档会提前烧掉月窗余额；此时让位给真正临期作废的账号。
   // 月窗重置后 remaining 回到 100%，规则自动失效。
