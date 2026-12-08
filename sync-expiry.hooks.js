@@ -10,6 +10,8 @@
 //   o = runsOut（过期量），仅 runsOutAt 带；策略按 MIN_RUNSOUT 过滤小批次。
 //   d = 每日签到限额：供应商给的是 resetsAt，但它当天作废而非重置，
 //       打标记让同步侧豁免 2h 保护、策略侧豁免 skipMs；已烧完的不进账本。
+//   z = zai 5h 作废窗：仅类型 A（只有 5h+月窗）保留，用 resetsAt 作排序键，
+//       同样豁免 2h/skipMs，策略侧按精确剩余时间排在积分类型之前。
 //   x = 耗尽占位：账号没有任何会作废/会到期的窗口时写入，显式标记它当前
 //       没有临期资格。账本保持命中以屏蔽 seat 里滞后的 soon/lapse，但不提供
 //       排序用的到期时间，账号自然回落到后段。
@@ -135,6 +137,18 @@ export function windowsToCandidates(p, windows) {
       ...monthly.map((w) => ({ at: w.resetsAt, out: w.remaining })),
     ];
   }
+  // zai：分两种账号。类型 A（用户的账号）只有 5h + 月窗，5h 窗的额度用不完就作废，
+  // 必须按 5h 窗的剩余刷新时间排序（月窗是 aside 展示窗，不作为排序键）；
+  // 类型 B 同时有周窗，按周窗排，5h 窗仍当速率窗过滤。用窗口名识别周窗。
+  if (/^zai/i.test(p.provider)) {
+    const hasWeekly = windows.some((w) => w && /7\s*days|week|周/i.test(String(w.name || '')));
+    if (!hasWeekly) {
+      return windows
+        .filter((w) => w && /5\s*hours/i.test(String(w.name || '')) && w.resetsAt && Number(w.remaining) > 0)
+        .map((w) => ({ at: w.resetsAt, short: true }));
+    }
+    // 类型 B：5h 窗过滤，周窗/月窗走通用分支（下面继续）
+  }
   // 书生端砚：5h/7d 窗额度极宽松（用量不足 0.1%），实际限制是整账号的「每月免费基础包」
   // 墨点额度，当月用不完即作废。只保留带 runsOutAt 的作废包作为排序键，
   // 5h/7d 重置窗不进账本，避免它们抢第一档排序键、也避免 paceLag 误判。
@@ -195,21 +209,22 @@ export function windowsToRows(candidates, now) {
     // 订阅制窗豁免 MIN_RUNSOUT：百分比尾量（如 opencode-go Month 剩 5%）
     // 也是已付费额度，不用就亏；积分类窗仍按绝对量阈值过滤无价值尾量。
     if (o !== undefined && Number.isFinite(o) && o < MIN_RUNSOUT && !c.subscription) continue;
-    // 真失效批次(o)与每日签到窗(d)豁免 MIN_MS：临近失效时仍要保留，
+    // 真失效批次(o)、每日签到窗(d)、zai 5h 作废窗(z)豁免 MIN_MS：临近失效时仍要保留，
     // 否则会从账本消失。重置型短窗仍需过 2h 保护，避免计数器/速率窗抢排序。
-    if (dt < MIN_MS && !c.daily && (o === undefined || !Number.isFinite(o))) continue;
+    if (dt < MIN_MS && !c.daily && !c.short && (o === undefined || !Number.isFinite(o))) continue;
     const row = { r: ms };
     if (o !== undefined && Number.isFinite(o)) row.o = Math.round(o * 100) / 100;
     if (c.daily) row.d = 1;
     if (c.weak) row.w = 1;
     if (c.subscription) row.s = 1;
+    if (c.short) row.z = 1;
     rows.push(row);
   }
   // 没有会作废/会到期的窗口时显式写耗尽占位：保持账本命中（屏蔽 seat 里
   // 滞后的 soon/lapse），但不给排序用的到期时间，账号回落到后段。
   if (!rows.length) return [{ x: 1 }];
   // 同一时刻的重复批次去重，优先保留信息量更大的记录；r 对齐到 5 分钟、o 取整
-  const weight = (r) => (r.d ? 2 : 0) + (r.o !== undefined ? 1 : 0);
+  const weight = (r) => (r.d ? 2 : 0) + (r.o !== undefined ? 1 : 0) + (r.z ? 1 : 0);
   const byTime = new Map();
   for (const row of rows) {
     row.r = Math.floor(row.r / ROUND_MS) * ROUND_MS;

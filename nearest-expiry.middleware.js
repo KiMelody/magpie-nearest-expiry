@@ -264,18 +264,20 @@ export const strategies = {
       let liveBatch = false; // 30 天内仍有余额的失效批次或 48h 内到期的窗口
       let sortIsCredit = false; // 有效排序键（最早窗）是否带 o：积分类优先用
       let sortIsWeak = false; // 有效排序键是否带 w：opencode-go 7d 同刻让位其他供应商
+      let sortIsZaiShort = false; // 有效排序键是否带 z：zai 5h 作废窗，按精确剩余时间优先于积分类型
       if (book && book.length && now > 0) {
         for (let w = 0; w < book.length; w++) {
           const e = book[w];
           if (!e || typeof e.r !== 'number' || e.r <= now) continue;
           if (e.r - now > HORIZON_MS) continue; // 长时效窗口：保留但不抢第一档
           if (e.o && e.o < MIN_RUNSOUT && !e.s) continue; // 订阅制窗(s)的百分比尾量也进排序
-          if (e.o || e.r - now <= URGENT_MS) liveBatch = true;
-          if (!e.o && !e.d && e.r - now < skipMs) continue;
+          if (e.o || e.z || e.r - now <= URGENT_MS) liveBatch = true;
+          if (!e.o && !e.d && !e.z && e.r - now < skipMs) continue;
           if (soonMin === 0 || e.r < soonMin) {
             soonMin = e.r;
             sortIsCredit = !!e.o; // 最早窗带 o 才算积分类；d 签到/重置窗不算
             sortIsWeak = !!e.w;
+            sortIsZaiShort = !!e.z;
           }
         }
       }
@@ -379,7 +381,7 @@ export const strategies = {
       const freeSpecial = free && freeMode !== 'normal';
       const tier = freeSpecial ? (freeMode === 'defer' ? 2 : 0) : (group === 2 ? 3 : group);
       rank.push({ i: i, group: group, tier: tier, free: free, freeSpecial: freeSpecial, soon: soonMin, day8: day8, credit: sortIsCredit,
-        weak: sortIsWeak, defer: defer, peak: peak, used: typeof s.used === 'number' ? s.used : 0,
+        zaiShort: sortIsZaiShort, weak: sortIsWeak, defer: defer, peak: peak, used: typeof s.used === 'number' ? s.used : 0,
         protect: protect, paceLag: paceLag, lagScore: lagScore, peakRank: peakRank, peakActive: peakActive, key: key });
     }
     // 到期分档：以全局最早到期为基准，每 dueBandMs 一档。跨档一律早到期优先，
@@ -407,10 +409,13 @@ export const strategies = {
       if (a.dueBand !== b.dueBand) return a.dueBand - b.dueBand; // 跨档：早到期的先烧
       if (a.peakRank !== b.peakRank) return a.peakRank - b.peakRank; // 档内：峰谷时段偏好
       if (a.defer !== b.defer) return a.defer ? 1 : -1; // 时段降权：非降权者优先
-      if (a.day8 > 0 && a.day8 === b.day8 && a.credit !== b.credit) {
-        return a.credit ? -1 : 1; // 同一天：积分类先用
+      // 同一天：积分类先用。但 zai 5h 作废窗(z)豁免这条——它的剩余刷新时间比积分
+      // 有效期短时应先烧，交给下面的精确 soon 比较决定，只有真正同刻才比 credit。
+      if (a.day8 > 0 && a.day8 === b.day8 && a.credit !== b.credit &&
+          !a.zaiShort && !b.zaiShort) {
+        return a.credit ? -1 : 1;
       }
-      if (a.soon !== b.soon) return a.soon - b.soon; // 精确到期时刻升序
+      if (a.soon !== b.soon) return a.soon - b.soon; // 精确到期时刻升序（zai 短窗靠这里压过积分）
       if (a.soon > 0 && a.weak !== b.weak) return a.weak ? 1 : -1; // 同刻：7d 弱窗让位其他供应商
       if (a.soon > 0 && a.peakActive && a.peak !== b.peak) return a.peak ? -1 : 1; // 同刻：有峰谷价者优先（低谷省钱；周末停用）
       if (a.soon > 0 && a.used !== b.used) return b.used - a.used; // 同刻：快用完的先烧
@@ -427,13 +432,13 @@ export const strategies = {
       const lead = normal[0];
       const t0 = lead.soon;
       const rot = normal.filter((r) => r.soon >= t0 && r.soon - t0 <= BAND_MS &&
-        r.day8 === lead.day8 && r.credit === lead.credit &&
+        r.day8 === lead.day8 && r.credit === lead.credit && r.zaiShort === lead.zaiShort &&
         r.weak === lead.weak && (!r.peakActive || r.peak === lead.peak) &&
         r.protect === lead.protect && r.peakRank === lead.peakRank &&
         r.dueBand === lead.dueBand);
       if (rot.length > 1) {
         const p = `${typeof pool === 'string' ? pool : ''}|${lead.peakActive && lead.peak ? 'p' : 'n'}|` +
-          `${lead.credit ? 'c' : 'f'}|${lead.weak ? 'w' : 's'}|${lead.day8}|` +
+          `${lead.credit ? 'c' : 'f'}|${lead.zaiShort ? 'z' : '-'}|${lead.weak ? 'w' : 's'}|${lead.day8}|` +
           `${lead.protect ? 't' : '-'}|${lead.peakRank}|${lead.dueBand}`;
         const last = cursors[p];
         let at = -1;
