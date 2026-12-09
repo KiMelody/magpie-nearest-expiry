@@ -1,6 +1,5 @@
 // magpie 路由策略：nearest-expiry —— 会作废的额度最先烧。
-// 同刻时优先有峰谷价的供应商（低谷期省成本）；高峰降权把这类供应商推后。
-// peakPricing 取 magpie 官方 4 类 + 单独维护的 workbuddy，可用 options 覆盖。
+// 峰谷价只认 deepseek 系列模型（按小时计费），其他模型是固定倍率，不套峰谷规则。
 // 精确到期时刻升序 → 先按到期档（dueBandDays，默认3天）分档，跨档早到期优先；
 //       同档内再比峰谷时段偏好 → 再用已用比例决胜 → 无到期数据的垫后 → resting/已用尽（used>=98）垫底。
 //       30 天外的窗口按无到期数据处理，长时效额度不抢第一档；used>=98 但账本
@@ -9,8 +8,8 @@
 //       有效排序键按 UTC+8 自然日算 4 天内到期的账号豁免降权，保持正常使用。
 // 峰价时段所有账号统一采用工作日 09:00-12:00、14:00-18:00 口径（opencode-go 口径），
 //       不再为 workbuddy 单设每天 08:30-22:00 的例外。
-// options.peakPricing 列出有峰谷价的供应商（默认官方 4 类 + workbuddy）；同刻到期时
-//       这类供应商优先，用于低谷期多用按峰谷计费的额度，不越过更早到期的账号。
+// 峰谷偏好只对 deepseek 模型生效：谷价时段 deepseek 席位优先，
+//       峰价时段其他固定倍率席位优先，把按小时计费的额度留到低谷。
 // options.paceBufferDays 控制 7d 订阅池的进度追赶：当剩余天数不足以按匀速烧完
 //       剩余额度（差超过 paceBufferDays 天）时，账号进入进度落后提权，等同临期保护
 //       跨档先烧，但真正的 16h 临期保护优先于它。只对 seat.usedWindow 标明 7 days
@@ -210,9 +209,6 @@ export const strategies = {
     const dueBandMs = typeof cfg.dueBandDays === 'number' ? cfg.dueBandDays * 86400 * 1000 : DUE_BAND_MS;
     const paceBufferMs = typeof cfg.paceBufferDays === 'number' ?
       cfg.paceBufferDays * 86400 * 1000 : DEFAULT_PACE_BUFFER_DAYS * 86400 * 1000;
-    // 峰谷价供应商清单：无 options 时用 magpie 官方 4 类 + 单独维护的 workbuddy
-    const peakList = Array.isArray(cfg.peakPricing) ? cfg.peakPricing :
-      ['deepseek', 'commandcode', 'opencode-go', 'ollama-cloud', 'workbuddy'];
     const freeModels = Array.isArray(cfg.freeModels) ? cfg.freeModels : [];
     let localDay = -1; let localMin = -1;
     if (now > 0) {
@@ -326,10 +322,11 @@ export const strategies = {
           }
         }
       }
-      let peak = false;
-      for (let p = 0; p < peakList.length; p++) {
-        if (prefixHit(key, peakList[p])) { peak = true; break; }
-      }
+      // 峰谷价只认 deepseek 系列模型：只有它按小时计费有峰谷，其他模型
+      // （如 workbuddy 的 minimax-m4 固定 0.35 倍率）套峰谷规则只会误排序。
+      // seat.model 由 magpie 透传（决策日志确认存在）；缺失时不误判为峰谷。
+      const modelName = typeof s.model === 'string' ? s.model.toLowerCase() : '';
+      const peak = modelName.indexOf('deepseek') >= 0;
       // 峰谷调度：小窗口 = d 签到窗或 24h 内到期的 o 批次；这类额度计价固定，
       // 留到峰价时段用最划算。谷价时段让有峰谷价账号优先，把小窗口压后。
       // 但任何账号距到期不足 NEAR_DUE_MS 时进入临期保护，无视峰谷按到期烧。
