@@ -23,7 +23,8 @@
 //   临时性免费必须显式配置，不再按 provider 一刀切，避免同渠道的收费模型被误置顶。
 // 数据面：seatJSON 只有 9 个字段（soon 只说何时重置、不说烧它消耗什么），
 //   故由 sync-expiry.hooks.js 定时把 /v1/magpie/quotas 的全量窗口账本注入 AUTO_BOOK：
-//   真实失效批次（runsOutAt/runsOut）自动升档；计数器型短窗仍靠 FIXES 跳过。
+//   真实失效批次（runsOutAt/runsOut）自动升档；计数器型短窗在同步源头排除，
+//   账本窗直接按到期排序，仅账本未命中时的 seat.soon 回落仍按供应商跳过假窗。
 // seat 字段（points.go seatJSON）：{ key, account, known, learns, used, soon[], pace, weight, resting, tokens }
 // 返回：seats 的索引排列，只定顺序；候选集、rest、failover 仍由 magpie 核心处理。
 
@@ -109,10 +110,14 @@ function peakActiveFor(local) {
 }
 // 按 pool 记住档内上一次选中的 key；模块常驻，热重载会清零（额度数据变了本就该重排）。
 const cursors = {};
+// 计数器/短速率窗在同步侧已排除，账本窗无需 skipMs 二次过滤。
+// 但账本未命中时 seat.soon 会带这些假窗，回落路径仍按供应商给跳过时长。
+const SOON_SKIP_FIXES = [
+  { prefix: 'workbuddy', hours: 36 }, // deepseek tokens (est.) 是用量计数器
+  { prefix: 'opencode-go', hours: 6 }, // 5h 速率窗不参与排序
+];
 const FIXES = [
-  // skipHours: 假窗口/计数器，吃掉短 resetsAt；daily: 数据面缺失的每日真蛋糕
-  { prefix: 'workbuddy', skipHours: 36 }, // deepseek tokens (est.) 是用量计数器，真池=月度 Credits
-  { prefix: 'opencode-go', skipHours: 6 }, // 5h 速率窗不参与排序，按 7d/月窗排（烧=纯赚）
+  // daily: 数据面缺失的每日真蛋糕
   { prefix: 'marvis', daily: true }, // 每日 10M tokens 的额度，00:00 刷新，数据面无 resetsAt
 ];
 // 全量窗口账本，由 sync-expiry.hooks.js 每 5 分钟从 /v1/magpie/quotas 注入。
@@ -241,7 +246,12 @@ export const strategies = {
         }
       }
       let skipMs = SOON_SKIP;
-      if (fix && fix.skipHours) skipMs = fix.skipHours * 3600 * 1000;
+      for (let f = 0; f < SOON_SKIP_FIXES.length; f++) {
+        if (s.key.indexOf(SOON_SKIP_FIXES[f].prefix) === 0) {
+          skipMs = SOON_SKIP_FIXES[f].hours * 3600 * 1000;
+          break;
+        }
+      }
       let soonMin = 0; // 0 = 无到期数据
       let soonMinKeep = 0; // 不过滤时的最小值（全被过滤则回退用）
       // 账本已经按账号给出可信窗口时，忽略 seat 自带的 soon/lapse：
@@ -253,14 +263,13 @@ export const strategies = {
           if (typeof t !== 'number' || t <= 0) continue;
           if (now > 0 && t - now > HORIZON_MS) continue; // 长时效窗口：保留但不抢第一档
           if (soonMinKeep === 0 || t < soonMinKeep) soonMinKeep = t;
-          if (now > 0 && t - now < skipMs) continue; // 计数器/重置型短窗口，有更晚窗口时忽略
+          if (now > 0 && t - now < SOON_SKIP) continue; // 计数器/重置型短窗口，有更晚窗口时忽略
           if (soonMin === 0 || t < soonMin) soonMin = t;
         }
         if (soonMin === 0) soonMin = soonMinKeep; // 全是短窗口：照常参与排序
       }
-      // 账本里的真实失效批次（runsOutAt）、每日签到窗(d)与到期窗口
-      // （resetsAt）取最早者。真失效批次与每日签到窗豁免 skipMs：它们是会
-      // 作废的额度，不能因为临近就被当成重置窗忽略。
+      // 账本里的窗口都是同步侧确认过的真实到期/作废窗，不再做 skipMs 二次过滤：
+      // 假窗与短速率窗已在源头排除。二次过滤曾漏掉 s 标记，误伤订阅制尾量。
       let liveBatch = false; // 30 天内仍有余额的失效批次或 48h 内到期的窗口
       let sortIsCredit = false; // 有效排序键（最早窗）是否带 o：积分类优先用
       let sortIsWeak = false; // 有效排序键是否带 w：opencode-go 7d 同刻让位其他供应商
@@ -272,7 +281,6 @@ export const strategies = {
           if (e.r - now > HORIZON_MS) continue; // 长时效窗口：保留但不抢第一档
           if (e.o && e.o < MIN_RUNSOUT && !e.s) continue; // 订阅制窗(s)的百分比尾量也进排序
           if (e.o || e.z || e.r - now <= URGENT_MS) liveBatch = true;
-          if (!e.o && !e.d && !e.z && e.r - now < skipMs) continue;
           if (soonMin === 0 || e.r < soonMin) {
             soonMin = e.r;
             sortIsCredit = !!e.o; // 最早窗带 o 才算积分类；d 签到/重置窗不算
