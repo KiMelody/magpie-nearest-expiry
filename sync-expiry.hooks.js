@@ -169,13 +169,12 @@ export function windowsToCandidates(p, windows) {
       const n = name(w);
       if (SHORT_WINDOW.test(n)) return false;
       if (skipWeekly && /7\s*days/i.test(n)) return false;
-      // 用量计数器窗（如 workbuddy 的 deepseek tokens (est.)）是展示用的
-      // 百分比，到点只是刷新，额度实际按月 Credits 扣。它没有 runsOutAt、没有 unit、
-      // 也没有每日签到名，会被下面的 subscription 判据误当成百分比订阅窗写进账本，
-      // 再靠策略侧的 skipMs 补救。这里在源头排除：limit 量级远大于 amount 的估算窗
-      // 就是计数器，它没有会作废的份额。显式特征判断替代「缺字段即订阅制」的猜测。
-      if (!w.runsOutAt && !w.unit && Number(w.limit) > 0 && Number(w.amount) > 0 &&
-          Number(w.limit) / Number(w.amount) > 1000) return false;
+      // 用量计数器窗（如 workbuddy 的 deepseek tokens (est.)）是展示用的百分比
+      // 计数器：名字含 tokens、无计量单位、无 runsOutAt，到点只是刷新，额度实际
+      // 按月 Credits 扣。它会被下面的 subscription 判据误当成百分比订阅窗写进账本。
+      // 按名字 + 结构特征排除，不用 limit/amount 比值——那个比值会随用量漂移
+      // （用量涨大后比值掉到阈值以下，假窗就混进来了）。
+      if (!w.runsOutAt && !w.unit && /tokens/i.test(n)) return false;
       // 烧完（remaining=0）的重置窗没有可消耗的额度，按耗尽处理，写 x 占位；
       // 每日签到额度烧完后同理，不再占第一档。
       if (!w.runsOutAt && Number(w.remaining) === 0) return false;
