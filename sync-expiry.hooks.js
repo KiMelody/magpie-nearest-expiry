@@ -51,7 +51,27 @@ const MAGPIE_DIR = join(homedir(), '.config', 'magpie');
 const DATA_DIR = join(MAGPIE_DIR, 'nearest-expiry');
 const LOG = join(DATA_DIR, 'sync-expiry.log');
 const INTERVAL = 5 * 60 * 1000;
-const QUOTAS_URL = 'http://127.0.0.1:3425/v1/magpie/quotas';
+// quotas 拉取端口可在插件 options 里配 quotasPort 覆盖，默认 3425（服务器端）。
+// 本机 magpie 若监听别的端口（如 hermes-lan 的 4000），改 options 即可，
+// 不必改源码硬链接，也不必重启托盘进程设环境变量。
+const DEFAULT_QUOTAS_PORT = 3425;
+function quotasUrl() {
+  let port = DEFAULT_QUOTAS_PORT;
+  try {
+    const d = JSON.parse(readFileSync(join(MAGPIE_DIR, 'plugins.json'), 'utf8'));
+    const list = Array.isArray(d.plugins) ? d.plugins : [];
+    for (const p of list) {
+      if (typeof p.spec === 'string' && p.spec.indexOf('magpie-nearest-expiry') >= 0) {
+        const q = p.options && p.options.quotasPort;
+        if (Number.isInteger(q) && q > 0 && q <= 65535) port = q;
+        break;
+      }
+    }
+  } catch {}
+  return `http://127.0.0.1:${port}/v1/magpie/quotas`;
+}
+const QUOTAS_URL = quotasUrl();
+export { QUOTAS_URL, quotasUrl };
 const REF_KEY_PATH = join(MAGPIE_DIR, 'account-ref.key');
 const PROVIDERS_PATH = join(MAGPIE_DIR, 'providers.json');
 const ROUTING_ID = 'nearest-expiry/nearest-expiry';

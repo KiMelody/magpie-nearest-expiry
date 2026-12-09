@@ -40,6 +40,8 @@ An account with no losing or resetting window gets an `x` exhaustion placeholder
 
 The hooks entry runs a lightweight 5-minute timer inside magpie's plugin host. It has no model-facing tools and does not change request bodies; it only refreshes the middleware source block so magpie hot-reloads the strategy.
 
+The hooks pull quotas from the local gateway's `/v1/magpie/quotas` on port 3425 by default. If a local magpie instance listens on a different port, set `quotasPort` in the plugin options (for example `{"quotasPort":4000}`) instead of editing the source or setting an environment variable. Reload the hooks after changing options for it to take effect.
+
 ## Skipping exhausted accounts inside a long turn
 
 With `stays=turn`, magpie promotes the last responder to the front of the candidate list on every request, so ranking an account last cannot stop a long turn from returning to it. The plugin exports `onAccount(account, ctx)`: every five minutes the hooks write the anonymous refs of accounts whose timed allowance is spent (the ledger's `x` placeholder) into an `AUTO_SKIP` block, and `onAccount` returns `{skip:true}` on a hit. magpie then tries the next candidate; once it succeeds, the turn's stickiness moves to the new account, so later requests in the same turn no longer return to the exhausted one.

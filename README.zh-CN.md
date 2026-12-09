@@ -40,6 +40,8 @@ hooks 只在账本内容变化时写文件，不再写入周期性时间戳，�
 
 hooks 入口在 magpie 插件宿主内运行一个 5 分钟定时器。它不向模型暴露工具，也不改请求体，只刷新 middleware 入口文件里的账本块，由 magpie 热重载策略。
 
+hooks 从本机网关的 `/v1/magpie/quotas` 拉配额，端口默认 3425。若本机 magpie 监听别的端口，可在插件 options 里设 `quotasPort`（例如本机实例监听 4000 时设 `{"quotasPort":4000}`），无需改源码或设环境变量。改 options 后需重载 hooks 才生效。
+
 ## 耗尽账号在同一长回合内跳过（onAccount）
 
 `stays=turn` 的粘性会在每个请求里把上次答复的账号强制提到首位，策略排到末尾也拦不住同一长回合内的继续消耗。插件导出 `onAccount(account, ctx)`：hooks 每 5 分钟把限时额度已烧完（账本 `x` 占位）账号的匿名 ref 写入 `AUTO_SKIP` 块，`onAccount` 命中即返回 `{skip:true}`，magpie 直接试下一个候选；答复成功后粘性改写到新账号，同一长回合从下一次请求起就不再回到耗尽账号。
