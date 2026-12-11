@@ -24,7 +24,7 @@
       "deferDueDays": 4,
       "freeModels": [
         { "pool": "group/auto-minimax-m4", "provider": "qoder-cn" },
-        { "pool": "group/auto-deepseek-v4-1-flash", "provider": "workbuddy-ai" }
+        { "pool": "group/auto-deepseek-v4-1-flash", "provider": "workbuddy-ai", "until": "2026-12-14T16:00:00Z" }
       ],
       "debugRefs": false
     }
