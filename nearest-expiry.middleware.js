@@ -118,6 +118,7 @@ const SOON_SKIP_FIXES = [
 const FIXES = [
   // daily: 数据面缺失的每日真蛋糕
   { prefix: 'marvis', daily: true }, // 每日 10M tokens 的额度，00:00 刷新，数据面无 resetsAt
+  { prefix: 'amd-cloud', daily: true }, // 每日 5 pts 的 24h 滚动额度，配额无 resetsAt/runsOutAt，按北京 00:00 刷新注入
 ];
 // 全量窗口账本，由 sync-expiry.hooks.js 每 5 分钟从 /v1/magpie/quotas 注入。
 // 结构：{ 账号键: [ {r: runsOutAt|resetsAt 的 unix ms, o: runsOut(可选),
