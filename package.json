@@ -1,6 +1,6 @@
 {
   "name": "middleware-nearest-expiry",
-  "version": "0.1.40",
+  "version": "0.1.41",
   "description": "A magpie routing strategy that burns the allowance expiring soonest first, with a hooks-based quota-book sync.",
   "license": "MIT",
   "files": [
@@ -23,7 +23,8 @@
       ],
       "deferDueDays": 4,
       "freeModels": [
-        { "pool": "group/auto-minimax-m4", "provider": "qoder-cn" }
+        { "pool": "group/auto-minimax-m4", "provider": "qoder-cn" },
+        { "pool": "group/auto-deepseek-v4-1-flash", "provider": "workbuddy-ai" }
       ],
       "debugRefs": false
     }
