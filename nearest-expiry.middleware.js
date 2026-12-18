@@ -358,20 +358,30 @@ export const strategies = {
       else peakRank = peak ? 0 : (smallWindow ? 4 : 2); // 谷价：峰谷账号优先，小窗口压后
       // 限时免费席位按请求组 + 渠道判定，until 到期自动回退到收费排序：
       // 峰价进第一梯队替代最贵付费，谷价压到 spent 之前，把免费额度留到峰价。
-      // 7d 订阅池进度追赶：seat 明确标 usedWindow="7 days" 时，used 是该池的使用百分比。
-      // 匀速所需天数 = 剩余额度比例×7，剩余天数不够且差超过缓冲就提权；
+      // 7d 订阅池进度追赶：匀速所需天数 = 剩余额度比例×7，剩余天数不够且差超过缓冲就提权；
       // lagScore 越大越落后，多个落后账号按它排序（同分按到期）。
+      // 月度订阅窗（qoder 等 unit=credits、usedWindow 缺失、usedRenews 有值、账本纯 r）
+      // 按同一套 7 天基准追赶：剩余 7 天没烧完就提权，避免月底来不及用完。
+      // 统一 7 天基准让月度窗与 7d 窗的 score 量级可比，无需归一化。
+      // 账本带 o(作废批次)/d(签到)/z(短窗) 的账号已有更优先的作废逻辑，不重复提权；
+      // unit 必须是 credits，排除魔粒等非标准订阅单位（魔搭不动）。
       let paceLag = false;
       let lagScore = 0;
-      if (paceBufferMs >= 0 && s.usedWindow === '7 days' && typeof s.used === 'number' &&
+      if (paceBufferMs >= 0 && typeof s.used === 'number' &&
           typeof s.usedRenews === 'string' && now > 0) {
-        const end = Date.parse(s.usedRenews);
-        if (Number.isFinite(end)) {
-          const remainingDays = (end - now) / 86400000;
-          const remainingRatio = Math.max(0, 1 - s.used / 100);
-          const needDays = remainingRatio * (PACE_WINDOW_MS / 86400000);
-          const score = needDays - remainingDays - (paceBufferMs / 86400000);
-          if (remainingDays > 0 && score > 0) { paceLag = true; lagScore = score; }
+        let paceWindowDays = 0;
+        if (s.usedWindow === '7 days') paceWindowDays = PACE_WINDOW_MS / 86400000;
+        else if (!s.usedWindow && s.unit === 'credits' && book && book.length &&
+                 !book.some((e) => e.o !== undefined || e.d || e.z)) paceWindowDays = PACE_WINDOW_MS / 86400000;
+        if (paceWindowDays > 0) {
+          const end = Date.parse(s.usedRenews);
+          if (Number.isFinite(end)) {
+            const remainingDays = (end - now) / 86400000;
+            const remainingRatio = Math.max(0, 1 - s.used / 100);
+            const needDays = remainingRatio * paceWindowDays;
+            const score = needDays - remainingDays - (paceBufferMs / 86400000);
+            if (remainingDays > 0 && score > 0) { paceLag = true; lagScore = score; }
+          }
         }
       }
       // 限时免费账号按时段分三态：
