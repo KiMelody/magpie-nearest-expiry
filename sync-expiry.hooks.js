@@ -169,6 +169,19 @@ export function windowsToCandidates(p, windows) {
     }
     // 类型 B：5h 窗过滤，周窗/月窗走通用分支（下面继续）
   }
+  // qoder-cn 月度订阅窗：账号 until 到点时订阅结束，账号内所有未耗尽的余额窗
+  // （Total credits、Add-on credits 等）一并作废，不只是 resetsAt==until 的主窗。
+  // 这类窗带 unit=credits，会被通用订阅判据(!unit)漏掉，又因无作废量 o 被 MIN_MS
+  // 当成重置短窗过滤成 x 占位，导致策略看不到临期额度。这里以账号 until 为作废时刻，
+  // 取主窗剩余额度当作废量(o)、subscription 标记，让它进账本打 s 参与排序与 7 天追赶；
+  // 同一时刻的多窗由 windowsToRows 去重合并，Add-on 随账号一起被优先消耗。
+  if (p.provider === 'qoder-cn' && p.until) {
+    const untilMs = Date.parse(p.until);
+    const main = windows.find((w) => w && !w.aside && Number(w.remaining) > 0);
+    if (Number.isFinite(untilMs) && main) {
+      return [{ at: new Date(untilMs).toISOString(), out: Number(main.remaining), subscription: true }];
+    }
+  }
   // 书生端砚：5h/7d 窗额度极宽松（用量不足 0.1%），实际限制是整账号的「每月免费基础包」
   // 墨点额度，当月用不完即作废。只保留带 runsOutAt 的作废包作为排序键，
   // 5h/7d 重置窗不进账本，避免它们抢第一档排序键、也避免 paceLag 误判。
