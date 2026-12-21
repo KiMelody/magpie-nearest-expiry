@@ -419,8 +419,15 @@ export const strategies = {
     rank.sort((a, b) => {
       if (a.tier !== b.tier) return a.tier - b.tier;
       if (a.protect !== b.protect) return a.protect ? -1 : 1; // 临期保护：无视峰谷，先烧
-      // 进度落后提权：仅次于真正的 16h 临期保护，跨到期档先烧；多个落后账号按落后程度排
-      if (a.paceLag !== b.paceLag) return a.paceLag ? -1 : 1;
+      // 进度落后提权：仅次于真正的 16h 临期保护，跨到期档先烧；多个落后账号按落后程度排。
+      // 1A 让位：若对手是真正会作废的账号（积分批次 o 或 zai 5h 窗）且到期不晚于追赶账号，
+      // 则追赶账号让位，先烧真临期额度。进度追赶只是预测模型，不能抢在确定的作废之前。
+      if (a.paceLag !== b.paceLag) {
+        const lag = a.paceLag ? a : b, real = a.paceLag ? b : a;
+        const realLoss = real.credit || real.zaiShort;
+        if (realLoss && real.soon > 0 && lag.soon > 0 && real.soon <= lag.soon) return a.paceLag ? 1 : -1;
+        return a.paceLag ? -1 : 1;
+      }
       if (a.paceLag && a.lagScore !== b.lagScore) return b.lagScore - a.lagScore;
       if (a.dueBand !== b.dueBand) return a.dueBand - b.dueBand; // 跨档：早到期的先烧
       if (a.peakRank !== b.peakRank) return a.peakRank - b.peakRank; // 档内：峰谷时段偏好
