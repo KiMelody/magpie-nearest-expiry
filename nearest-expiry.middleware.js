@@ -271,9 +271,14 @@ export const strategies = {
       let sortIsCredit = false; // 有效排序键（最早窗）是否带 o：积分类优先用
       let sortIsWeak = false; // 有效排序键是否带 w：opencode-go 7d 同刻让位其他供应商
       let sortIsZaiShort = false; // 有效排序键是否带 z：zai 5h 作废窗，按精确剩余时间优先于积分类型
-      if (book && book.length && now > 0) {
-        for (let w = 0; w < book.length; w++) {
-          const e = book[w];
+      // 限时免费池命中的组+渠道：账本里的 f 窗是独立模型免费额度，
+      // 只用 f 窗参与该组排序，账号通用积分窗不越界影响免费组。
+      const freeSeat = isFreeSeat(pool, s.key, freeModels, now);
+      const freeBook = freeSeat && book ? book.filter((e) => e && e.f) : null;
+      const sortBook = freeSeat ? (freeBook && freeBook.length ? freeBook : []) : book;
+      if (sortBook && sortBook.length && now > 0) {
+        for (let w = 0; w < sortBook.length; w++) {
+          const e = sortBook[w];
           if (!e || typeof e.r !== 'number' || e.r <= now) continue;
           if (e.r - now > HORIZON_MS) continue; // 长时效窗口：保留但不抢第一档
           if (e.o && e.o < MIN_RUNSOUT && !e.s) continue; // 订阅制窗(s)的百分比尾量也进排序
@@ -332,9 +337,10 @@ export const strategies = {
       // 留到峰价时段用最划算。谷价时段让有峰谷价账号优先，把小窗口压后。
       // 但任何账号距到期不足 NEAR_DUE_MS 时进入临期保护，无视峰谷按到期烧。
       let smallWindow = false;
-      if (book && book.length && now > 0) {
-        for (let w = 0; w < book.length; w++) {
-          const e = book[w];
+      const smallBook = freeSeat ? sortBook : book;
+      if (smallBook && smallBook.length && now > 0) {
+        for (let w = 0; w < smallBook.length; w++) {
+          const e = smallBook[w];
           if (!e || typeof e.r !== 'number' || e.r <= now) continue;
           if (e.d || (e.o && e.r - now <= SMALL_WINDOW_MS)) { smallWindow = true; break; }
         }
@@ -349,7 +355,7 @@ export const strategies = {
       //   2 谷价用无峰谷账号
       //   3 峰价用峰谷账号（最贵，最该排后）
       //   4 谷价时的小窗口（留到峰价用最划算，压到队尾）
-      const free = isFreeSeat(pool, s.key, freeModels, now);
+      const free = freeSeat;
       let peakRank;
       if (protect) peakRank = 0; // 临期保护：无视峰谷，按到期优先
       else if (!peakActive) peakRank = 0; // 周末：停用峰谷偏好，所有账号一视同仁

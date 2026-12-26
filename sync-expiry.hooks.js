@@ -103,6 +103,20 @@ function refName() {
   } catch {}
   return pluginSpec();
 }
+// 每个请求都会经过 onRequest，ctx.options 是当前插件配置；缓存下来供定时 sync 使用。
+// 同步定时器在首次请求前就可能跑，因此同时从 plugins.json 读一份初始配置。
+let liveOptions = null;
+function pluginOptions() {
+  if (liveOptions) return liveOptions;
+  try {
+    const d = JSON.parse(readFileSync(join(MAGPIE_DIR, 'plugins.json'), 'utf8'));
+    const list = Array.isArray(d.plugins) ? d.plugins : [];
+    for (const p of list) {
+      if (typeof p.spec === 'string' && p.spec.indexOf('magpie-nearest-expiry') >= 0) return p.options || {};
+    }
+  } catch {}
+  return {};
+}
 const MIN_RUNSOUT = 10;
 const SMALL_WINDOW_MS = 24 * 3600 * 1000; // 短窗判定，与 middleware 的 SMALL_WINDOW_MS 一致
 const MIN_MS = 2 * 3600 * 1000;
@@ -136,11 +150,47 @@ async function fetchQuotas() {
   } catch (e) { log(`quotas fetch failed: ${e.message}`); return null; }
 }
 
+// 限时免费池（options.freeModels）命中的「组 + 渠道」，其模型免费窗与账号通用积分无关。
+// 这些窗口单独打 f 标记：免费组排序只认 f 窗，通用积分窗不进免费组排序键；
+// 通用积分账本照常保留给其他组，且 f 窗存在时不生成 x 占位与跳过名单。
+// 按组名映射到该组的成员模型名，用于识别 quotas 窗口名（如 kimi-k3.2-flash tokens）。
+function freePoolsForProvider(options, provider, now) {
+  const list = options && Array.isArray(options.freeModels) ? options.freeModels : [];
+  const groups = nearestGroupsWithMembers();
+  const out = [];
+  for (const m of list) {
+    if (!m || typeof m !== 'object') continue;
+    if (String(m.provider || '') !== String(provider || '')) continue;
+    if (m.until) {
+      const t = Date.parse(m.until);
+      if (!isNaN(t) && now > t) continue;
+    }
+    const g = groups.find((x) => x.id === String(m.pool || '').replace(/^group\//, ''));
+    if (g && g.models.length) out.push(g.models);
+  }
+  return out;
+}
+function isFreePoolWindow(w, modelSets) {
+  const n = String((w && w.name) || '').toLowerCase();
+  if (/credits|积分|points/.test(n)) return false; // 通用积分窗不参与免费组排序
+  return modelSets.some((models) => models.some((m) => {
+    const low = m.toLowerCase();
+    return n === low || n.startsWith(`${low} tokens`);
+  }));
+}
+
 // 把窗口按 provider 语义映射成统一候选。各分支只负责「这个窗口是什么类型」，
 // 之后的阈值过滤、去重、账本签名由 windowsToRows 统一处理，所有 provider 同一套规则。
-// 候选字段：at 到期时刻；out 作废量（有值即 o）；weak/daily/subscription 为语义标记。
-export function windowsToCandidates(p, windows) {
+// 候选字段：at 到期时刻；out 作废量（有值即 o）；free/daily/subscription 为语义标记。
+export function windowsToCandidates(p, windows, options) {
   const name = (w) => String((w && w.name) || '');
+  const now = Date.now();
+  const freeSets = freePoolsForProvider(options, p.provider, now);
+  // 限时免费池命中的组+渠道：独立模型免费窗打 f 标记，与通用积分窗分开进账本。
+  // 策略在免费组只认 f 窗排序，通用积分窗留给其他组；used=100 视为已烧完。
+  const freeCandidates = freeSets.length ? (windows || [])
+    .filter((w) => isFreePoolWindow(w, freeSets) && Number(w.used) < 100 && (w.resetsAt || w.runsOutAt))
+    .map((w) => ({ at: w.resetsAt || w.runsOutAt, short: true, free: true })) : [];
   if (p.provider === 'codearts') {
     // 0.3.25 起厂商把 runsOutAt/runsOut 挪到「总积分」上，分项桶只作 aside。
     // 月度「总积分/基础积分包」当月用完即作废（用户确认），按作废余额处理：
@@ -196,7 +246,7 @@ export function windowsToCandidates(p, windows) {
   const monthWindow = p.provider === 'opencode-go' &&
     windows.find((w) => w && /month/i.test(name(w)));
   const skipWeekly = !!monthWindow && Number(monthWindow.remaining) <= 20;
-  return windows
+  const creditCandidates = windows
     .filter((w) => {
       if (!w || !(w.runsOutAt || w.resetsAt)) return false;
       const n = name(w);
@@ -232,6 +282,7 @@ export function windowsToCandidates(p, windows) {
         daily,
       };
     });
+  return [...freeCandidates, ...creditCandidates];
 }
 
 // 所有 provider 共用的账本构建：先按作废量阈值过滤，再去重，最后做整数化与持久化签名。
@@ -243,7 +294,7 @@ export function windowsToRows(candidates, now) {
     const ms = Date.parse(c.at);
     if (!Number.isFinite(ms)) continue;
     const dt = ms - now;
-    if (dt > MAX_MS) continue;
+    if (dt > MAX_MS || (c.free && dt <= 0)) continue;
     const o = c.out === undefined ? undefined : Number(c.out);
     // 订阅制窗豁免 MIN_RUNSOUT：百分比尾量（如 opencode-go Month 剩 5%）
     // 也是已付费额度，不用就亏；积分类窗仍按绝对量阈值过滤无价值尾量。
@@ -256,22 +307,25 @@ export function windowsToRows(candidates, now) {
     if (c.daily) row.d = 1;
     if (c.weak) row.w = 1;
     if (c.subscription) row.s = 1;
-    if (c.short) row.z = 1;
+    if (c.short && !c.free) row.z = 1;
+    if (c.free) row.f = 1;
     rows.push(row);
   }
   // 没有会作废/会到期的窗口时显式写耗尽占位：保持账本命中（屏蔽 seat 里
   // 滞后的 soon/lapse），但不给排序用的到期时间，账号回落到后段。
   if (!rows.length) return [{ x: 1 }];
-  // 同一时刻的重复批次去重，优先保留信息量更大的记录；r 对齐到 5 分钟、o 取整
+  // f 窗保留精确刷新时刻、不与通用积分窗互相去重；其余 r 对齐到 5 分钟、o 取整
   const weight = (r) => (r.d ? 2 : 0) + (r.o !== undefined ? 1 : 0) + (r.z ? 1 : 0);
+  const freeRows = rows.filter((r) => r.f);
   const byTime = new Map();
   for (const row of rows) {
+    if (row.f) continue;
     row.r = Math.floor(row.r / ROUND_MS) * ROUND_MS;
     if (row.o !== undefined) row.o = Math.round(row.o);
     const prev = byTime.get(row.r);
     if (!prev || weight(row) > weight(prev)) byTime.set(row.r, row);
   }
-  return [...byTime.values()].sort((a, b) => a.r - b.r).slice(0, 12);
+  return [...freeRows, ...byTime.values()].sort((a, b) => a.r - b.r).slice(0, 12);
 }
 
 async function sync() {
@@ -289,7 +343,7 @@ async function sync() {
     const windows = p.windows || [];
     // 两边走同一条流水线：provider 语义只在 windowsToCandidates 里体现，
     // 阈值过滤、去重、签名全部由 windowsToRows 统一处理。
-    const candidates = windowsToCandidates(p, windows);
+    const candidates = windowsToCandidates(p, windows, pluginOptions());
     book[key] = windowsToRows(candidates, now);
   }
   const lines = Object.keys(book).sort().map((k) => `  ${JSON.stringify(k)}: ${JSON.stringify(book[k])},`);
@@ -345,23 +399,25 @@ function accountRef(key, user, plan) {
   return mac.digest('hex').slice(0, 32);
 }
 
-// nearest-expiry 组列表：每组含成员 provider 集合。member 形如
-// "officeace/deepseek-v4.1-flash"，取 provider id 部分。
-function nearestGroups() {
+// nearest-expiry 组列表：每组含成员 provider 集合与模型名集合。
+// member 形如 "officeace/deepseek-v4.1-flash"，取 provider id 与模型 id。
+function nearestGroupsWithMembers() {
   const groups = [];
   try {
     const d = JSON.parse(readFileSync(PROVIDERS_PATH, 'utf8'));
     for (const g of (Array.isArray(d.groups) ? d.groups : [])) {
       if (g.routing !== ROUTING_ID) continue;
-      const providers = new Set();
+      const providers = new Set(), models = new Set();
       for (const m of (Array.isArray(g.members) ? g.members : [])) {
-        if (typeof m === 'string' && m.indexOf('/') > 0) providers.add(m.slice(0, m.indexOf('/')));
+        const p = typeof m === 'string' ? m.indexOf('/') : -1;
+        if (p > 0) { providers.add(m.slice(0, p)); models.add(m.slice(p + 1)); }
       }
-      if (providers.size) groups.push(providers);
+      if (providers.size) groups.push({ id: g.id, providers, models: [...models] });
     }
   } catch {}
   return groups;
 }
+function nearestGroups() { return nearestGroupsWithMembers().map((g) => g.providers); }
 
 // 解析现有 skip 块，供等价判断使用（整体结构比较，含 handoffs/bestRef）
 function parseSkip(text) {
@@ -484,6 +540,7 @@ function buildSkipRefs(dataRows, book) {
 function orderingSig(rows) {
   const parts = [];
   for (const row of rows) {
+    if (row && row.f !== undefined) { parts.push(`f${row.r}`); continue; }
     if (row && row.x !== undefined) { parts.push('x'); continue; }
     if (!row || typeof row.r !== 'number') { parts.push('?'); continue; }
     parts.push(`${row.r}:${row.o !== undefined ? 'o' : '-'}${row.d !== undefined ? 'd' : '-'}` +
@@ -519,4 +576,8 @@ const run = async () => {
 setTimeout(run, 5 * 1000); // 加载后 5s 先跑一次
 setInterval(run, INTERVAL);
 
-export async function onRequest() { return undefined; }
+export async function onRequest(_body, ctx) {
+  // 让定时 sync 用上当前生效的 options（含 freeModels 与其 until）
+  if (ctx && ctx.options && typeof ctx.options === 'object') liveOptions = ctx.options;
+  return undefined;
+}
