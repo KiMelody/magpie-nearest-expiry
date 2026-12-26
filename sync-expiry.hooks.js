@@ -358,7 +358,7 @@ async function sync() {
   if (!re.test(content) || !skipRe.test(content)) { log('AUTO blocks not found'); return; }
   // 生成跳过名单：x 耗尽账号 + 短窗刚耗尽交接事件 + 全组最优账号 ref。
   // 整组耗尽时清空 skip，避免所有候选被 skip 导致请求失败。
-  const skipRefs = buildSkipRefs(data.data, book);
+  const skipRefs = buildSkipRefs(data.data, book, pluginOptions());
   let prevSkipObj = null;
   try {
     const m = content.match(skipRe);
@@ -494,13 +494,27 @@ function buildHandoffs(dataRows, book, prevBook, prevSkip) {
   return { handoffs, bestRef };
 }
 
-function buildSkipRefs(dataRows, book) {
+function buildSkipRefs(dataRows, book, options) {
   const key = readRefKey();
   if (!key) { log('ref key not ready, skip list empty'); return []; }
   const groups = nearestGroups();
   if (!groups.length) return [];
   const nearestSet = new Set();
   for (const g of groups) for (const p of g) nearestSet.add(p);
+  // 命中未过期 freeModels 的组+渠道：独立模型免费窗要调用后才显示，
+  // x 占位只代表通用积分尾量不足，不能据此跳过账号，否则从未调用过的
+  // 账号永远拿不到第一次免费调用。until 过期后豁免自动失效。
+  const freeProviders = new Set();
+  const freeList = options && Array.isArray(options.freeModels) ? options.freeModels : [];
+  const now = Date.now();
+  for (const m of freeList) {
+    if (!m || typeof m !== 'object' || !m.provider || !m.pool) continue;
+    if (m.until) {
+      const t = Date.parse(m.until);
+      if (!isNaN(t) && now > t) continue;
+    }
+    if (nearestSet.has(String(m.provider))) freeProviders.add(String(m.provider));
+  }
   // 收集每个 provider 的账号：user -> plan
   const accounts = [];
   for (const row of (Array.isArray(dataRows) ? dataRows : [])) {
@@ -526,6 +540,7 @@ function buildSkipRefs(dataRows, book) {
   const kept = [];
   for (const ak of accountKeys) {
     if (!isExhausted(ak)) continue;
+    if (freeProviders.has(ak.a.provider)) continue;
     // 该账号所在的组里若还有别的非耗尽账号，就正常 skip。
     // 只有当它所在的每一个组都全耗尽（组里所有 provider 的所有账号都耗尽），
     // 才不 skip 它，避免整组无候选时请求失败。
