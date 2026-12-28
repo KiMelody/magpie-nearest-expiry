@@ -142,7 +142,9 @@ function atomicWrite(file, text) {
 async function fetchQuotas() {
   try {
     const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 10000);
+    // /v1/magpie/quotas 会串行拉取各供应商配额，账号增多后实测约 12s，
+    // 10s 超时会让整轮同步被 abort、账本冻结；留足余量且小于 5 分钟同步周期。
+    const timer = setTimeout(() => ctl.abort(), 30000);
     const res = await fetch(QUOTAS_URL, { signal: ctl.signal });
     clearTimeout(timer);
     if (!res.ok) { log(`quotas http ${res.status}`); return null; }
