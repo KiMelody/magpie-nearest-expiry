@@ -19,7 +19,8 @@
 //      "until": "2026-12-14T16:00:00Z" }]
 //   命中时工作日 9 点以后、峰价与周末进第一梯队替代最贵付费，仅工作日凌晨 0-9 点
 //   压到队尾把免费额度留到白天；until 到期后自动按收费处理，回到原来的到期排序。
-//   临时性免费必须显式配置，不再按 provider 一刀切，避免同渠道的收费模型被误置顶。
+//   模型名带 free 且不带 paid 的端点在 options.freeUntil（默认北京 2027-01-14 全天结束）
+//   前同样按免费处理；带 paid 的端点始终是付费端点，不享受免费优先级。
 // 数据面：seatJSON 只有 9 个字段（soon 只说何时重置、不说烧它消耗什么），
 //   故由 sync-expiry.hooks.js 定时把 /v1/magpie/quotas 的全量窗口账本注入 AUTO_BOOK：
 //   真实失效批次（runsOutAt/runsOut）自动升档；计数器型短窗在同步源头排除，
@@ -142,18 +143,27 @@ const AUTO_SKIP = {
 /*AUTO-SKIP-END*/
 };
 
+// 限免到北京 2027-01-14 全天结束（UTC 2027-01-14T15:59:59Z），可用 options.freeUntil 覆盖。
+const DEFAULT_FREE_UNTIL = '2027-01-14T15:59:59Z';
+function freeUntilMs(options) {
+  const cfg = options && typeof options === 'object' ? options : {};
+  const raw = typeof cfg.freeUntil === 'string' ? cfg.freeUntil : DEFAULT_FREE_UNTIL;
+  const t = Date.parse(raw);
+  return isNaN(t) ? 0 : t; // 0 表示不设截止
+}
+// 模型名带 free 且不带 paid 才是免费端点；paid 端点一律按付费处理。
+function isFreeEndpointModel(model, now, untilMs) {
+  if (typeof model !== 'string') return false;
+  const low = model.toLowerCase();
+  if (low.indexOf('free') < 0 || low.indexOf('paid') >= 0) return false;
+  if (untilMs && now > untilMs) return false;
+  return true;
+}
 // skip 名单是账号级的（ref 由 user+plan 算出），但 onAccount 是全局钩子：
 // 免费模型本身不消耗额度，调用 free 模型时不应被账号级 skip 卡住；
 // 付费模型仍按 ref skip，保证限时额度烧完后 turn 快速轮转。
-// magpie 没有暴露价格字段，只能按模型名判定：路径或冒号分隔的任一段
-// 等于 free 或以 -free 结尾（覆盖 hy4-flash-free、:free、xxx-free/yyy 等形态）。
-function isFreeModel(model) {
-  if (typeof model !== 'string') return false;
-  const parts = model.toLowerCase().split(/[/:]/);
-  for (let i = 0; i < parts.length; i++) {
-    if (parts[i] === 'free' || parts[i].endsWith('-free')) return true;
-  }
-  return false;
+function isFreeModel(model, now, options) {
+  return isFreeEndpointModel(model, now, freeUntilMs(options));
 }
 
 // 每次实际下发订阅账号前检查：耗尽账号直接跳过，试下一个候选。
@@ -169,7 +179,7 @@ export function onAccount(account, ctx) {
   const refs = AUTO_SKIP.refs;
   if (!account || typeof account.ref !== 'string') return undefined;
   // 免费模型不消耗额度：粘性留着无所谓，skip 反而会误伤，直接放行。
-  if (isFreeModel(account.model)) return undefined;
+  if (isFreeModel(account.model, now, ctx && ctx.options)) return undefined;
   if (Array.isArray(refs)) {
     for (let i = 0; i < refs.length; i++) {
       if (refs[i] === account.ref) return { skip: true };
@@ -211,6 +221,7 @@ export const strategies = {
     const paceBufferMs = typeof cfg.paceBufferDays === 'number' ?
       cfg.paceBufferDays * 86400 * 1000 : DEFAULT_PACE_BUFFER_DAYS * 86400 * 1000;
     const freeModels = Array.isArray(cfg.freeModels) ? cfg.freeModels : [];
+    const freeUntil = freeUntilMs(cfg);
     let localDay = -1; let localMin = -1;
     if (now > 0) {
       try {
@@ -273,7 +284,10 @@ export const strategies = {
       let sortIsZaiShort = false; // 有效排序键是否带 z：zai 5h 作废窗，按精确剩余时间优先于积分类型
       // 限时免费池命中的组+渠道：账本里的 f 窗是独立模型免费额度，
       // 只用 f 窗参与该组排序，账号通用积分窗不越界影响免费组。
-      const freeSeat = isFreeSeat(pool, s.key, freeModels, now);
+      // 模型名带 free（且不带 paid、未过 freeUntil）的端点同样按免费处理；
+      // paid 端点一律走普通排序，不享受免费优先级。
+      const freeSeat = isFreeSeat(pool, s.key, freeModels, now) ||
+        isFreeEndpointModel(s.model, now, freeUntil);
       const freeBook = freeSeat && book ? book.filter((e) => e && e.f) : null;
       const sortBook = freeSeat ? (freeBook && freeBook.length ? freeBook : []) : book;
       if (sortBook && sortBook.length && now > 0) {
