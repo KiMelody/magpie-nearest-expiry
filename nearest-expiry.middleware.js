@@ -49,7 +49,9 @@ function prefixHit(key, prefix) {
 }
 // 限时免费判定：按请求组(pool) + 账号渠道(key 的 provider 段)匹配，带 until 自动过期。
 // pool 形如 "group/auto-deepseek-v4-1-flash"；provider 取 seat key 的首段。
-function isFreeSeat(pool, key, freeModels, now) {
+// model 可选，传入时精确匹配 seat.model（用于同渠道内区分免费端点与 paid 端点）。
+function isFreeSeat(pool, key, model, freeModels, now) {
+  if (typeof model === 'string' && model.toLowerCase().indexOf('paid') >= 0) return false;
   if (!Array.isArray(freeModels) || !freeModels.length) return false;
   const provider = typeof key === 'string' ? key.split('@')[0].split('/')[0] : '';
   for (let i = 0; i < freeModels.length; i++) {
@@ -57,6 +59,7 @@ function isFreeSeat(pool, key, freeModels, now) {
     if (!m || typeof m !== 'object') continue;
     if (m.pool && String(pool) !== String(m.pool)) continue;
     if (m.provider && provider !== String(m.provider)) continue;
+    if (m.model && String(model || '') !== String(m.model)) continue;
     if (m.until) {
       const t = Date.parse(m.until);
       if (!isNaN(t) && now > t) continue; // 过期后按收费处理
@@ -288,7 +291,7 @@ export const strategies = {
       // 核心层标为 free=true 的席位（实际下发到 -free 端点，但 seat.model 仍是裸名）
       // 也按免费处理；paid 端点一律走普通排序，不享受免费优先级。
       const seatFree = s.free === true && (!freeUntil || now <= freeUntil);
-      const freeSeat = isFreeSeat(pool, s.key, freeModels, now) ||
+      const freeSeat = isFreeSeat(pool, s.key, s.model, freeModels, now) ||
         isFreeEndpointModel(s.model, now, freeUntil) || seatFree;
       const freeBook = freeSeat && book ? book.filter((e) => e && e.f) : null;
       const sortBook = freeSeat ? (freeBook && freeBook.length ? freeBook : []) : book;
