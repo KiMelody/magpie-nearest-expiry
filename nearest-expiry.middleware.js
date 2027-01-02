@@ -285,9 +285,11 @@ export const strategies = {
       // 限时免费池命中的组+渠道：账本里的 f 窗是独立模型免费额度，
       // 只用 f 窗参与该组排序，账号通用积分窗不越界影响免费组。
       // 模型名带 free（且不带 paid、未过 freeUntil）的端点同样按免费处理；
-      // paid 端点一律走普通排序，不享受免费优先级。
+      // 核心层标为 free=true 的席位（实际下发到 -free 端点，但 seat.model 仍是裸名）
+      // 也按免费处理；paid 端点一律走普通排序，不享受免费优先级。
+      const seatFree = s.free === true && (!freeUntil || now <= freeUntil);
       const freeSeat = isFreeSeat(pool, s.key, freeModels, now) ||
-        isFreeEndpointModel(s.model, now, freeUntil);
+        isFreeEndpointModel(s.model, now, freeUntil) || seatFree;
       const freeBook = freeSeat && book ? book.filter((e) => e && e.f) : null;
       const sortBook = freeSeat ? (freeBook && freeBook.length ? freeBook : []) : book;
       if (sortBook && sortBook.length && now > 0) {
